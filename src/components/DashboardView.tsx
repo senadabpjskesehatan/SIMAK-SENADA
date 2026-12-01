@@ -91,17 +91,62 @@ export const DashboardView: React.FC = () => {
   }, [filteredTickets]);
 
   // Performance per Agent Leaderboard
-  const agentPerformance = useMemo(() => {
+  const { agentPerformance, totalRankedAgents } = useMemo(() => {
+    const isPetugasRole = role === 'petugas' && !!currentUser?.name;
+
+    // For petugas users, calculate full ranking across all agents for the active period/category/status
+    // before isolating the logged-in user's own row so their true rank position is preserved.
+    const sourceTickets = isPetugasRole
+      ? tickets.filter((t) => {
+          if (filters.kategori !== 'all' && t.kategori !== filters.kategori) return false;
+          if (filters.periode !== 'all') {
+            const ticketDate = new Date(t.tanggalTiket);
+            const today = new Date();
+            if (filters.periode === 'today') {
+              if (ticketDate.toISOString().slice(0, 10) !== today.toISOString().slice(0, 10)) return false;
+            } else if (filters.periode === '7days') {
+              const diffDays = (today.getTime() - ticketDate.getTime()) / (1000 * 3600 * 24);
+              if (diffDays > 7 || diffDays < 0) return false;
+            } else if (filters.periode === '30days') {
+              const diffDays = (today.getTime() - ticketDate.getTime()) / (1000 * 3600 * 24);
+              if (diffDays > 30 || diffDays < 0) return false;
+            }
+          }
+          return true;
+        })
+      : filteredTickets;
+
+    const sourceEvaluations = isPetugasRole
+      ? evaluations.filter((e) => {
+          if (filters.kategori !== 'all' && e.ticket.kategori !== filters.kategori) return false;
+          if (filters.status !== 'all' && e.status !== filters.status) return false;
+          if (filters.periode !== 'all') {
+            const evalDate = new Date(e.tanggalSampling);
+            const today = new Date();
+            if (filters.periode === 'today') {
+              if (evalDate.toISOString().slice(0, 10) !== today.toISOString().slice(0, 10)) return false;
+            } else if (filters.periode === '7days') {
+              const diffDays = (today.getTime() - evalDate.getTime()) / (1000 * 3600 * 24);
+              if (diffDays > 7 || diffDays < 0) return false;
+            } else if (filters.periode === '30days') {
+              const diffDays = (today.getTime() - evalDate.getTime()) / (1000 * 3600 * 24);
+              if (diffDays > 30 || diffDays < 0) return false;
+            }
+          }
+          return true;
+        })
+      : filteredEvaluations;
+
     const map = new Map<string, { total: number; sampled: number; scoreSum: number; disputes: number; ratings: number[] }>();
 
-    filteredTickets.forEach((t) => {
+    sourceTickets.forEach((t) => {
       const current = map.get(t.namaPetugas) || { total: 0, sampled: 0, scoreSum: 0, disputes: 0, ratings: [] };
       current.total += 1;
       if (t.rating) current.ratings.push(t.rating);
       map.set(t.namaPetugas, current);
     });
 
-    filteredEvaluations.forEach((e) => {
+    sourceEvaluations.forEach((e) => {
       const agent = e.ticket.namaPetugas;
       const current = map.get(agent) || { total: 0, sampled: 0, scoreSum: 0, disputes: 0, ratings: [] };
       current.sampled += 1;
@@ -110,21 +155,39 @@ export const DashboardView: React.FC = () => {
       map.set(agent, current);
     });
 
-    return Array.from(map.entries()).map(([name, stat]) => {
-      const avgScore = stat.sampled > 0 ? Math.round((stat.scoreSum / stat.sampled) * 10) / 10 : 0;
-      const avgRating = stat.ratings.length > 0
-        ? Math.round((stat.ratings.reduce((a, b) => a + b, 0) / stat.ratings.length) * 10) / 10
-        : 5;
-      return {
-        name,
-        totalTickets: stat.total,
-        sampledCount: stat.sampled,
-        averageScore: avgScore,
-        disputes: stat.disputes,
-        rating: avgRating,
-      };
-    }).sort((a, b) => b.averageScore - a.averageScore);
-  }, [filteredTickets, filteredEvaluations]);
+    const ranked = Array.from(map.entries())
+      .map(([name, stat]) => {
+        const avgScore = stat.sampled > 0 ? Math.round((stat.scoreSum / stat.sampled) * 10) / 10 : 0;
+        const avgRating = stat.ratings.length > 0
+          ? Math.round((stat.ratings.reduce((a, b) => a + b, 0) / stat.ratings.length) * 10) / 10
+          : 5;
+        return {
+          name,
+          totalTickets: stat.total,
+          sampledCount: stat.sampled,
+          averageScore: avgScore,
+          disputes: stat.disputes,
+          rating: avgRating,
+        };
+      })
+      .sort((a, b) => b.averageScore - a.averageScore)
+      .map((item, idx) => ({
+        ...item,
+        rank: idx + 1,
+      }));
+
+    if (isPetugasRole && currentUser?.name) {
+      const targetName = currentUser.name.trim().toLowerCase();
+      const filteredOwn = ranked.filter((item) => {
+        const matchesUser = item.name.trim().toLowerCase() === targetName;
+        const matchesFilter = filters.namaPetugas === 'all' || item.name === filters.namaPetugas;
+        return matchesUser && matchesFilter;
+      });
+      return { agentPerformance: filteredOwn, totalRankedAgents: ranked.length };
+    }
+
+    return { agentPerformance: ranked, totalRankedAgents: ranked.length };
+  }, [tickets, evaluations, filteredTickets, filteredEvaluations, filters, role, currentUser]);
 
   // Performance per Indicator breakdown
   const indicatorStats = useMemo(() => {
@@ -448,10 +511,14 @@ export const DashboardView: React.FC = () => {
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                Peringkat & Kinerja Mutu Jawaban Petugas
+                {role === 'petugas'
+                  ? 'Peringkat & Kinerja Mutu Jawaban Anda'
+                  : 'Peringkat & Kinerja Mutu Jawaban Petugas'}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Nilai akhir resmi setelah rekonsiliasi sanggahan QA
+                {role === 'petugas'
+                  ? `Menampilkan peringkat pribadi Anda${totalRankedAgents > 0 ? ` dari ${totalRankedAgents} petugas` : ''} setelah rekonsiliasi sanggahan QA`
+                  : 'Nilai akhir resmi setelah rekonsiliasi sanggahan QA'}
               </p>
             </div>
             {['qa', 'team_leader', 'petugas'].includes(role || '') ? (
@@ -487,7 +554,9 @@ export const DashboardView: React.FC = () => {
                 {agentPerformance.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-6 text-center text-slate-400">
-                      Tidak ada data petugas yang cocok dengan filter saat ini.
+                      {role === 'petugas'
+                        ? 'Belum ada data peringkat mutu untuk akun Anda pada filter saat ini.'
+                        : 'Tidak ada data petugas yang cocok dengan filter saat ini.'}
                     </td>
                   </tr>
                 ) : (
@@ -497,8 +566,11 @@ export const DashboardView: React.FC = () => {
                       <tr key={`agent-perf-${agent.name || 'unnamed'}-${idx}`} className="hover:bg-slate-50 transition">
                         <td className="py-3 px-3">
                           <div className="flex items-center gap-2">
-                            <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-600 font-bold text-[10px] flex items-center justify-center">
-                              {idx + 1}
+                            <span
+                              title={`Peringkat ${agent.rank} dari ${totalRankedAgents} petugas`}
+                              className="w-5 h-5 rounded-full bg-slate-100 text-slate-600 font-bold text-[10px] flex items-center justify-center"
+                            >
+                              {agent.rank}
                             </span>
                             <span className="font-semibold text-slate-800">{agent.name}</span>
                           </div>

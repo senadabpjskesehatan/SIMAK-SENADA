@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { SamplingEvaluation, KeputusanAkhirData, IndicatorScore } from '../types';
+import { SamplingEvaluation, KeputusanAkhirData, IndicatorScore, Indicator } from '../types';
+import { DEFAULT_NILAI_OPTIONS, getOptionPercentage } from '../data/mockData';
 import {
   Bell,
   CheckCircle2,
@@ -25,6 +26,7 @@ export const QaRebuttalInboxView: React.FC = () => {
   const {
     evaluations,
     indicators,
+    totalIndicatorWeight,
     currentUser,
     submitQaKeputusanAkhir,
     setActiveTab,
@@ -56,9 +58,58 @@ export const QaRebuttalInboxView: React.FC = () => {
   const [activeItem, setActiveItem] = useState<SamplingEvaluation | null>(null);
   const [decisionType, setDecisionType] = useState<'DITERIMA_PENUH' | 'DITERIMA_SEBAGIAN' | 'DITOLAK'>('DITERIMA_SEBAGIAN');
   const [adjustedScores, setAdjustedScores] = useState<Record<string, number>>({});
+  const [selectedNilaiMap, setSelectedNilaiMap] = useState<Record<string, string>>({});
   const [catatanPutusan, setCatatanPutusan] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [toastSuccess, setToastSuccess] = useState<string | null>(null);
+
+  const getEnabledOptions = (ind: Indicator) => {
+    return ind.pilihanNilai && ind.pilihanNilai.length > 0
+      ? ind.pilihanNilai.filter((p) => p.enabled)
+      : DEFAULT_NILAI_OPTIONS.filter((p) => p.enabled);
+  };
+
+  const resolveOptionFromScore = (ind: Indicator, existing?: IndicatorScore) => {
+    const pilihan = getEnabledOptions(ind);
+    if (existing?.selectedNilai) {
+      const exactNilai = pilihan.find((p) => p.nilai === existing.selectedNilai);
+      if (exactNilai) return exactNilai;
+    }
+    if (existing) {
+      const numericFirst = [...pilihan].sort((a, b) => {
+        if (a.nilai === 'N/A' && b.nilai !== 'N/A') return 1;
+        if (a.nilai !== 'N/A' && b.nilai === 'N/A') return -1;
+        return 0;
+      });
+      const exactPct = numericFirst.find((p) => getOptionPercentage(p) === existing.score);
+      if (exactPct) return exactPct;
+
+      const candidates = numericFirst.filter((p) => p.nilai !== 'N/A');
+      const pool = candidates.length > 0 ? candidates : pilihan;
+      if (pool.length > 0) {
+        return pool.reduce((best, curr) => {
+          const diffBest = Math.abs(getOptionPercentage(best) - existing.score);
+          const diffCurr = Math.abs(getOptionPercentage(curr) - existing.score);
+          return diffCurr < diffBest ? curr : best;
+        }, pool[0]);
+      }
+    }
+    return pilihan[pilihan.length - 1] || pilihan[0] || DEFAULT_NILAI_OPTIONS[4];
+  };
+
+  const buildInitialStateFromItem = (item: SamplingEvaluation) => {
+    const scoresMap: Record<string, number> = {};
+    const nilaiMap: Record<string, string> = {};
+
+    indicators.forEach((ind) => {
+      const existing = item.scores.find((s) => s.indicatorId === ind.id);
+      const matchedOpt = resolveOptionFromScore(ind, existing);
+      nilaiMap[ind.id] = matchedOpt.nilai;
+      scoresMap[ind.id] = existing ? existing.score : getOptionPercentage(matchedOpt);
+    });
+
+    return { scoresMap, nilaiMap };
+  };
 
   const handleOpenReview = (item: SamplingEvaluation) => {
     setActiveItem(item);
@@ -66,19 +117,17 @@ export const QaRebuttalInboxView: React.FC = () => {
     setCatatanPutusan('');
     setErrorMessage('');
 
-    // Pre-populate adjusted scores with current scores
-    const current: Record<string, number> = {};
-    item.scores.forEach((s) => {
-      current[s.indicatorId] = s.score;
-    });
-    setAdjustedScores(current);
+    const { scoresMap, nilaiMap } = buildInitialStateFromItem(item);
+    setAdjustedScores(scoresMap);
+    setSelectedNilaiMap(nilaiMap);
   };
 
   // Calculate live revised score
   const calculatedRevisedTotal = (scoresRecord: Record<string, number>) => {
+    if (indicators.length === 0) return 0;
     const totalBobot = indicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
     const weightedSum = indicators.reduce((acc, ind) => {
-      const score = scoresRecord[ind.id] ?? 80;
+      const score = scoresRecord[ind.id] ?? 100;
       return acc + (score * (ind.bobot || 0));
     }, 0);
     return Math.round((weightedSum / totalBobot) * 10) / 10;
@@ -89,22 +138,44 @@ export const QaRebuttalInboxView: React.FC = () => {
     if (!activeItem) return;
 
     if (type === 'DITOLAK') {
-      // Revert to initial scores
-      const initial: Record<string, number> = {};
-      activeItem.scores.forEach((s) => {
-        initial[s.indicatorId] = s.score;
-      });
-      setAdjustedScores(initial);
+      const { scoresMap, nilaiMap } = buildInitialStateFromItem(activeItem);
+      setAdjustedScores(scoresMap);
+      setSelectedNilaiMap(nilaiMap);
       setCatatanPutusan(`Sanggahan ditolak. Argumentasi belum memenuhi klausul standar pelayanan mutu BPJS Kesehatan. Nilai awal ${activeItem.nilaiAwal} dipertahankan.`);
     } else if (type === 'DITERIMA_PENUH') {
-      // Grant suggested score or boost
-      const boosted: Record<string, number> = {};
-      activeItem.scores.forEach((s) => {
-        boosted[s.indicatorId] = Math.min(100, s.score + 10);
+      const boostedScores: Record<string, number> = {};
+      const boostedNilai: Record<string, string> = {};
+
+      indicators.forEach((ind) => {
+        const pilihan = getEnabledOptions(ind);
+        const existing = activeItem.scores.find((s) => s.indicatorId === ind.id);
+        const naOption = pilihan.find((p) => p.nilai === 'N/A');
+
+        if (existing?.selectedNilai === 'N/A' && naOption) {
+          boostedNilai[ind.id] = naOption.nilai;
+          boostedScores[ind.id] = getOptionPercentage(naOption);
+          return;
+        }
+
+        const nonNaOptions = pilihan.filter((p) => p.nilai !== 'N/A');
+        const pool = nonNaOptions.length > 0 ? nonNaOptions : pilihan;
+        const bestOpt = pool.reduce((best, curr) => {
+          const pctCurr = getOptionPercentage(curr);
+          const pctBest = getOptionPercentage(best);
+          return pctCurr >= pctBest ? curr : best;
+        }, pool[0] || DEFAULT_NILAI_OPTIONS[4]);
+
+        boostedNilai[ind.id] = bestOpt.nilai;
+        boostedScores[ind.id] = getOptionPercentage(bestOpt);
       });
-      setAdjustedScores(boosted);
+
+      setSelectedNilaiMap(boostedNilai);
+      setAdjustedScores(boostedScores);
       setCatatanPutusan(`Sanggahan diterima penuh setelah mempertimbangkan bukti regulasi dan dasar SOP yang dilampirkan oleh petugas ${activeItem.ticket.namaPetugas}.`);
     } else {
+      const { scoresMap, nilaiMap } = buildInitialStateFromItem(activeItem);
+      setAdjustedScores(scoresMap);
+      setSelectedNilaiMap(nilaiMap);
       setCatatanPutusan(`Sanggahan diterima sebagian. Penyesuaian nilai dilakukan pada indikator terkait pemahaman regulasi dan kelengkapan tindak lanjut.`);
     }
   };
@@ -118,13 +189,31 @@ export const QaRebuttalInboxView: React.FC = () => {
       return;
     }
 
-    const finalScores: IndicatorScore[] = indicators.map((ind) => ({
-      indicatorId: ind.id,
-      score: adjustedScores[ind.id] ?? 80,
-      notes: `Putusan QA: ${adjustedScores[ind.id] ?? 80}`,
-    }));
+    const finalScores: IndicatorScore[] =
+      decisionType === 'DITOLAK'
+        ? activeItem.scores.map((s) => ({
+            ...s,
+            notes: s.notes || `Putusan QA (Nilai Awal Dipertahankan): ${s.score}%`,
+          }))
+        : indicators.map((ind) => {
+            const pilihan = getEnabledOptions(ind);
+            const fallbackOpt = pilihan[pilihan.length - 1] || pilihan[0] || DEFAULT_NILAI_OPTIONS[4];
+            const selectedNilai = selectedNilaiMap[ind.id] || fallbackOpt.nilai;
+            const chosenOpt = pilihan.find((p) => p.nilai === selectedNilai) || fallbackOpt;
+            const score = adjustedScores[ind.id] ?? getOptionPercentage(chosenOpt);
 
-    const finalTotal = calculatedRevisedTotal(adjustedScores);
+            return {
+              indicatorId: ind.id,
+              score,
+              selectedNilai,
+              notes: `Putusan QA: Nilai ${selectedNilai} (${score}%)`,
+            };
+          });
+
+    const finalTotal =
+      decisionType === 'DITOLAK'
+        ? activeItem.nilaiAwal
+        : calculatedRevisedTotal(adjustedScores);
 
     const payload: KeputusanAkhirData = {
       tanggalKeputusan: new Date().toISOString().replace('T', ' ').slice(0, 19),
@@ -404,8 +493,22 @@ export const QaRebuttalInboxView: React.FC = () => {
                 <div className="text-[10px] uppercase font-semibold text-slate-400">
                   Nilai Akhir Resmi (Live)
                 </div>
-                <div className="text-xl font-extrabold text-amber-300">
-                  {calculatedRevisedTotal(adjustedScores)} <span className="text-xs font-normal text-slate-400">/ 100</span>
+                <div className="flex items-center gap-2 justify-end mt-0.5">
+                  <span className="text-xl font-extrabold text-amber-300">
+                    {decisionType === 'DITOLAK' ? activeItem.nilaiAwal : calculatedRevisedTotal(adjustedScores)}{' '}
+                    <span className="text-xs font-normal text-slate-400">/ 100</span>
+                  </span>
+                  <span
+                    className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${
+                      (decisionType === 'DITOLAK' ? activeItem.nilaiAwal : calculatedRevisedTotal(adjustedScores)) >= 90
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                    }`}
+                  >
+                    {(decisionType === 'DITOLAK' ? activeItem.nilaiAwal : calculatedRevisedTotal(adjustedScores)) >= 90
+                      ? 'Lulus'
+                      : 'Tidak Lulus'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -499,46 +602,85 @@ export const QaRebuttalInboxView: React.FC = () => {
               {/* Adjust Indikator Scores if accepted partial/full */}
               {decisionType !== 'DITOLAK' && (
                 <div className="space-y-3 pt-2">
-                  <div className="font-bold text-slate-700 flex items-center justify-between">
-                    <span>Penyesuaian Skor per Indikator Mutu:</span>
-                    <span className="text-[11px] font-semibold text-teal-800">
-                      Geser slider untuk mengubah nilai
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                      <Sliders className="w-3.5 h-3.5 text-teal-700" />
+                      Penilaian per Indikator Mutu (Sesuai Pilihan Indikator & Bobot)
+                    </h3>
+                    <span className="text-xs text-slate-500 font-medium">
+                      Total Bobot:{' '}
+                      <span className={totalIndicatorWeight === 100 ? 'text-teal-700 font-bold' : 'text-rose-600 font-bold'}>
+                        {totalIndicatorWeight}%
+                      </span>
                     </span>
                   </div>
 
-                  <div className="space-y-2.5">
+                  <div className="space-y-3.5">
                     {indicators.map((ind, idx) => {
-                      const cur = adjustedScores[ind.id] ?? 80;
+                      const pilihanNilai = getEnabledOptions(ind);
+                      const fallbackOpt = pilihanNilai[pilihanNilai.length - 1] || pilihanNilai[0] || DEFAULT_NILAI_OPTIONS[4];
+                      const currentNilai = selectedNilaiMap[ind.id] || fallbackOpt.nilai;
+                      const selectedOptObj = pilihanNilai.find((p) => p.nilai === currentNilai) || fallbackOpt;
+                      const currentScore = adjustedScores[ind.id] ?? getOptionPercentage(selectedOptObj);
+                      const initialEntry = activeItem.scores.find((s) => s.indicatorId === ind.id);
+
                       return (
-                        <div key={`qa-adj-ind-${ind.id}-${idx}`} className="bg-slate-50 p-3 rounded-lg border border-slate-200">
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span className="font-semibold text-slate-800">{ind.nama} (Bobot {ind.bobot}%)</span>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={cur}
+                        <div
+                          key={`qa-adj-ind-${ind.id}-${idx}`}
+                          className="bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="min-w-6 h-6 px-1.5 rounded-lg bg-teal-700 text-white font-extrabold text-[10px] flex items-center justify-center">
+                                  {ind.nomorSOP ?? idx + 1}
+                                </span>
+                                <h4 className="font-bold text-xs text-slate-900">{ind.nama}</h4>
+                                <span className="text-[10px] font-bold bg-teal-100 text-teal-800 px-1.5 py-0.5 rounded">
+                                  Bobot {ind.bobot}%
+                                </span>
+                                {initialEntry && (
+                                  <span className="text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded">
+                                    Awal: {initialEntry.selectedNilai ? `Nilai ${initialEntry.selectedNilai} (${initialEntry.score}%)` : `${initialEntry.score}%`}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500 mt-1 pl-7">
+                                {ind.deskripsi}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0 pl-7 sm:pl-0">
+                              <label className="text-[11px] font-bold text-slate-600">Pilih Nilai:</label>
+                              <select
+                                value={currentNilai}
                                 onChange={(e) => {
-                                  const val = Math.min(100, Math.max(0, Number(e.target.value) || 0));
-                                  setAdjustedScores((prev) => ({ ...prev, [ind.id]: val }));
+                                  const val = e.target.value;
+                                  setSelectedNilaiMap((prev) => ({ ...prev, [ind.id]: val }));
+                                  const chosenOpt = pilihanNilai.find((p) => p.nilai === val);
+                                  const numScore = getOptionPercentage(chosenOpt);
+                                  setAdjustedScores((prev) => ({ ...prev, [ind.id]: numScore }));
                                 }}
-                                className="w-14 px-1.5 py-0.5 rounded border border-slate-300 text-center font-bold text-xs bg-white"
-                              />
-                              <span className="text-slate-400">/ 100</span>
+                                className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
+                              >
+                                {pilihanNilai.map((opt, oIdx) => (
+                                  <option key={`qa-rev-opt-${ind.id}-${opt.nilai}-${oIdx}`} value={opt.nilai}>
+                                    Nilai {opt.nilai} - {opt.label} ({getOptionPercentage(opt)}%)
+                                  </option>
+                                ))}
+                              </select>
+                              <span className="bg-teal-700 text-white font-extrabold text-xs px-2.5 py-1.5 rounded-lg shadow-2xs">
+                                {currentScore}%
+                              </span>
                             </div>
                           </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={cur}
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              setAdjustedScores((prev) => ({ ...prev, [ind.id]: val }));
-                            }}
-                            className="w-full accent-amber-600 h-2 bg-slate-200 rounded-lg cursor-pointer"
-                          />
+
+                          {selectedOptObj?.referensiKetentuan && (
+                            <div className="pl-7 bg-white/80 rounded-lg p-2.5 border border-slate-200 text-[11px] text-slate-600">
+                              <span className="font-bold text-teal-800">Referensi Nilai {currentNilai}:</span>{' '}
+                              {selectedOptObj.referensiKetentuan}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
