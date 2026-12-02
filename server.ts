@@ -745,12 +745,21 @@ app.post('/api/data/clear-all', (_req, res) => {
 // 12. POST Push / Merge Full State
 app.post('/api/data/sync-state', (req, res) => {
   try {
-    const { state } = req.body;
+    const body = req.body || {};
+    const state =
+      body.state && typeof body.state === 'object'
+        ? body.state
+        : body.evaluations || body.tickets || body.users || body.indicators || body.calibrations || body.sheetConfig
+          ? body
+          : null;
     const current = getServerDb();
     if (state && typeof state === 'object') {
+      const sanitizedState = Object.fromEntries(
+        Object.entries(state).filter(([, v]) => v !== undefined)
+      );
       const merged: ServerDatabase = {
         ...current,
-        ...state,
+        ...sanitizedState,
         version: (current.version || 0) + 1,
         lastUpdated: new Date().toISOString(),
       };

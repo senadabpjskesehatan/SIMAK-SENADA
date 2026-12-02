@@ -37,21 +37,46 @@ export const HistorySanggahanView: React.FC = () => {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const handleDownloadTemplate = () => {
-    const templateRows = [
-      [
-        'Nomor Tiket', 'Tanggal Tiket', 'Kategori', 'Pokok Masalah', 'Topik Masalah', 'Isi Keluhan', 'Isi Jawaban', 'Rating', 'Nama Petugas',
-        'Tanggal Sampling', 'Quality Aasurance',
-        'Salam Pembuka', 'Menyapa Peserta', 'Pemilihan Topik Masalah', 'Anaisis', 'Akurasi Informasi', 'Edukasi Tambahan', 'Kesesuaian Tindak Lanjut', 'Pemilihan Kata Dan Bahasa', 'Kemampuan Presentasi', 'Edukasi Rating', 'Salam Penutup',
-        'Catatan'
-      ],
-      [
-        'TKT-2025-9001', '01/02/2025', 'Informasi', 'Pelayanan Faskes', 'Syarat Pendaftaran', 'Peserta menanyakan syarat faskes.', 'Petugas menjelaskan persyaratan KTP & KK.', 5, 'DINDA MUTIA HIDAYATI',
-        '02/02/2025', 'SITI QA SPECIALIST',
-        3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3,
-        'Pelayanan sangat baik dan komunikatif.'
-      ]
+    const activeIndicators = indicators.length > 0 ? indicators : INITIAL_INDICATORS;
+    const headers = [
+      'Nomor Tiket',
+      'Tanggal Tiket',
+      'Kategori',
+      'Pokok Masalah',
+      'Topik Masalah',
+      'Isi Keluhan',
+      'Isi Jawaban',
+      'Rating',
+      'Nama Petugas',
+      'Tanggal Sampling',
+      'Quality Assurance',
+      ...activeIndicators.map((ind) => ind.nama),
+      'Catatan',
     ];
+    const defaultQaName =
+      currentUser?.role === 'qa' && currentUser?.name
+        ? currentUser.name
+        : 'RIZKA LAILATUL AMALIA';
+    const sampleRow = [
+      'TKT-2025-9001',
+      '01/02/2025',
+      'Informasi',
+      'Pelayanan Faskes',
+      'Syarat Pendaftaran',
+      'Peserta menanyakan syarat faskes.',
+      'Petugas menjelaskan persyaratan KTP & KK.',
+      5,
+      'DINDA MUTIA HIDAYATI',
+      '02/02/2025',
+      defaultQaName,
+      ...activeIndicators.map(() => 3),
+      'Pelayanan sangat baik dan komunikatif.',
+    ];
+    const templateRows = [headers, sampleRow];
     const ws = XLSX.utils.aoa_to_sheet(templateRows);
+    ws['!cols'] = headers.map((h) => ({
+      wch: Math.min(40, Math.max(h.length + 4, 14)),
+    }));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template Upload History');
     XLSX.writeFile(wb, 'template_upload_history_dan_nilai_akhir.xlsx');
@@ -341,7 +366,7 @@ export const HistorySanggahanView: React.FC = () => {
             <button
               onClick={handleDownloadTemplate}
               className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition"
-              title="Unduh Template Excel 23 Kolom"
+              title="Unduh Template Excel"
             >
               <Download className="w-3.5 h-3.5 text-slate-500" />
               Unduh Template

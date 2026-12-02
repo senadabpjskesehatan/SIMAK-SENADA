@@ -24,7 +24,14 @@ import {
   DEFAULT_NILAI_OPTIONS,
   getOptionPercentage,
 } from '../data/mockData';
-import { parseCSV, parseExcelFile, generateSampleGoogleSheetCSV, cleanCategory } from '../utils/csvParser';
+import {
+  parseCSV,
+  parseExcelFile,
+  generateSampleGoogleSheetCSV,
+  cleanCategory,
+  detectDelimiter,
+  normalizeRating,
+} from '../utils/csvParser';
 import * as XLSX from 'xlsx';
 import {
   collection,
@@ -2398,18 +2405,458 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     try {
       onProgress?.(20, 'Membaca berkas Excel history & nilai akhir...');
       const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
-      const sheetName = workbook.SheetNames[0];
-      if (!sheetName) {
-        return { success: false, message: 'File Excel tidak memiliki lembar kerja (sheet).' };
+
+      const parseDelimitedText = (rawText: string): any[][] => {
+        const text = rawText.replace(/^\uFEFF/, '').trim();
+        if (!text) return [];
+        const delimiter = detectDelimiter(text);
+        const parsedRows: string[][] = [];
+        let currentRow: string[] = [];
+        let currentCell = '';
+        let insideQuotes = false;
+
+        for (let i = 0; i < text.length; i++) {
+          const char = text[i];
+          const nextChar = text[i + 1];
+          if (char === '"') {
+            if (insideQuotes && nextChar === '"') {
+              currentCell += '"';
+              i++;
+            } else {
+              insideQuotes = !insideQuotes;
+            }
+          } else if (char === delimiter && !insideQuotes) {
+            currentRow.push(currentCell.trim());
+            currentCell = '';
+          } else if ((char === '\r' || char === '\n') && !insideQuotes) {
+            if (char === '\r' && nextChar === '\n') i++;
+            currentRow.push(currentCell.trim());
+            currentCell = '';
+            if (currentRow.some((c) => c !== '')) {
+              parsedRows.push(currentRow);
+            }
+            currentRow = [];
+          } else {
+            currentCell += char;
+          }
+        }
+        if (currentCell !== '' || currentRow.length > 0) {
+          currentRow.push(currentCell.trim());
+          if (currentRow.some((c) => c !== '')) {
+            parsedRows.push(currentRow);
+          }
+        }
+        return parsedRows;
+      };
+
+      const activeIndicators = indicators.length > 0 ? indicators : INITIAL_INDICATORS;
+
+      const normalizeHeaderClean = (val: any): string =>
+        String(val || '')
+          .trim()
+          .toLowerCase()
+          .replace(/&/g, 'dan')
+          .replace(/anaisis|analisa/g, 'analisis')
+          .replace(/aasurance/g, 'assurance')
+          .replace(/[^a-z0-9]/g, '');
+
+      const normalizeIndicatorHeaderClean = (val: any): string => {
+        const stripped = String(val || '')
+          .trim()
+          .toLowerCase()
+          .replace(/^indikator\s*(?:#?\s*\d+)?\s*[-:.]?\s*/i, '')
+          .replace(/^\d+\s*[-.):]\s*/i, '')
+          .replace(/\(\s*\d+(?:[.,]\d+)?\s*%\s*\)/g, '')
+          .replace(/\[\s*\d+\s*\]$/g, '')
+          .replace(/&/g, 'dan')
+          .replace(/anaisis|analisa/g, 'analisis');
+        return stripped.replace(/[^a-z0-9]/g, '');
+      };
+
+      const indicatorNormList = activeIndicators.map((ind) => ({
+        ind,
+        normName: normalizeIndicatorHeaderClean(ind.nama),
+        fullNorm: normalizeHeaderClean(ind.nama),
+      }));
+
+      type HeaderFieldKey =
+        | 'nomorTiket'
+        | 'tanggalTiket'
+        | 'tanggalSampling'
+        | 'kategori'
+        | 'pokokMasalah'
+        | 'topikMasalah'
+        | 'isiKeluhan'
+        | 'isiJawaban'
+        | 'rating'
+        | 'namaPetugas'
+        | 'petugasTeam'
+        | 'qaName'
+        | 'nilaiAwal'
+        | 'nilaiFinal'
+        | 'catatan'
+        | 'catatanPutusan'
+        | 'statusPutusan'
+        | 'adaSanggahan'
+        | 'alasanSanggahan'
+        | 'argumenPetugas'
+        | 'status';
+
+      const classifyMetadataHeader = (rawHeader: any): HeaderFieldKey | null => {
+        const clean = normalizeHeaderClean(rawHeader);
+        if (!clean) return null;
+
+        if (
+          clean === 'nomortiket' ||
+          clean === 'notiket' ||
+          clean === 'ticketid' ||
+          clean === 'noticket' ||
+          clean === 'kodetiket' ||
+          clean === 'idtiket' ||
+          (clean.includes('nomor') && clean.includes('tiket'))
+        ) {
+          return 'nomorTiket';
+        }
+        if (clean.includes('tanggalsampling') || clean.includes('tglsampling') || clean === 'samplingdate') {
+          return 'tanggalSampling';
+        }
+        if (
+          clean.includes('tanggaltiket') ||
+          clean.includes('tgltiket') ||
+          clean.includes('tanggalkeluhan') ||
+          clean.includes('tglkeluhan') ||
+          clean.includes('tanggallapor') ||
+          clean.includes('tgllapor') ||
+          clean.includes('tanggalmasuk') ||
+          clean === 'tanggal' ||
+          clean === 'tgl' ||
+          clean === 'date'
+        ) {
+          return 'tanggalTiket';
+        }
+        if (
+          clean === 'kategori' ||
+          clean === 'category' ||
+          clean === 'kategoritiket' ||
+          clean === 'kategorilayanan' ||
+          clean === 'jenistiket'
+        ) {
+          return 'kategori';
+        }
+        if (clean.includes('pokokmasalah') || clean === 'pokok' || clean === 'pokokpermasalahan') {
+          return 'pokokMasalah';
+        }
+        if (clean.includes('topikmasalah') || clean === 'topik' || clean === 'subtopik') {
+          return 'topikMasalah';
+        }
+        if (
+          clean.includes('isikeluhan') ||
+          clean === 'keluhan' ||
+          clean === 'keluhanpeserta' ||
+          clean === 'pertanyaan' ||
+          clean === 'uraiankeluhan'
+        ) {
+          return 'isiKeluhan';
+        }
+        if (
+          clean.includes('isijawaban') ||
+          clean === 'jawaban' ||
+          clean === 'jawabanpetugas' ||
+          clean === 'respons' ||
+          clean === 'responpetugas'
+        ) {
+          return 'isiJawaban';
+        }
+        if (clean === 'rating' || clean === 'ratingpeserta' || clean.includes('bintang')) {
+          return 'rating';
+        }
+        if (clean === 'timpetugas' || clean === 'tim' || clean === 'team' || clean === 'kelompoktim') {
+          return 'petugasTeam';
+        }
+        if (
+          clean === 'namapetugas' ||
+          clean === 'petugas' ||
+          clean === 'petugaslayanan' ||
+          clean === 'agent' ||
+          clean === 'namaagent' ||
+          clean === 'namacs' ||
+          clean === 'namaoperator'
+        ) {
+          return 'namaPetugas';
+        }
+        if (
+          clean.includes('qualityassurance') ||
+          clean.includes('asesorqa') ||
+          clean === 'qa' ||
+          clean === 'namaqa' ||
+          clean === 'petugasqa' ||
+          clean === 'qapenilai' ||
+          clean === 'evaluator' ||
+          clean === 'asesor' ||
+          clean === 'penilai'
+        ) {
+          return 'qaName';
+        }
+        if (clean === 'nilaiawalqa' || clean === 'nilaiawal') {
+          return 'nilaiAwal';
+        }
+        if (clean === 'nilaiakhirfinal' || clean === 'nilaifinal' || clean === 'nilaiakhir') {
+          return 'nilaiFinal';
+        }
+        if (clean.includes('catatanputusan')) {
+          return 'catatanPutusan';
+        }
+        if (clean.includes('statusputusan')) {
+          return 'statusPutusan';
+        }
+        if (clean === 'adasanggahan') {
+          return 'adaSanggahan';
+        }
+        if (clean === 'alasansanggahan') {
+          return 'alasanSanggahan';
+        }
+        if (clean === 'argumenpetugas') {
+          return 'argumenPetugas';
+        }
+        if (clean === 'status' || clean === 'statusevaluasi') {
+          return 'status';
+        }
+        if (
+          clean === 'catatan' ||
+          clean === 'catatanawalqa' ||
+          clean === 'catatanqa' ||
+          clean === 'catatanevaluasi' ||
+          clean === 'notes' ||
+          clean === 'komentar'
+        ) {
+          return 'catatan';
+        }
+        return null;
+      };
+
+      const findMatchingIndicatorId = (rawHeader: any, assignedIds: Set<string>): string | null => {
+        const cleanFull = normalizeHeaderClean(rawHeader);
+        const cleanInd = normalizeIndicatorHeaderClean(rawHeader);
+        if (!cleanFull && !cleanInd) return null;
+
+        // 1. Exact normalized match
+        const exact = indicatorNormList.find(
+          (item) =>
+            !assignedIds.has(item.ind.id) &&
+            ((cleanInd && item.normName === cleanInd) || item.fullNorm === cleanFull)
+        );
+        if (exact) return exact.ind.id;
+
+        // 2. Match by Indikator #<nomorSOP> when present
+        const sopMatch = String(rawHeader || '').match(/indikator\s*#?\s*(\d+)/i);
+        if (sopMatch) {
+          const sopNum = Number(sopMatch[1]);
+          const bySop = indicatorNormList.find(
+            (item) => !assignedIds.has(item.ind.id) && item.ind.nomorSOP === sopNum
+          );
+          if (bySop) return bySop.ind.id;
+        }
+
+        // 3. Partial inclusion match (avoid matching very short ambiguous tokens)
+        if (cleanInd.length >= 5) {
+          const partial = indicatorNormList.find(
+            (item) =>
+              !assignedIds.has(item.ind.id) &&
+              item.normName.length >= 5 &&
+              (item.normName.includes(cleanInd) || cleanInd.includes(item.normName))
+          );
+          if (partial) return partial.ind.id;
+        }
+        return null;
+      };
+
+      const isCsvFile = file.name.toLowerCase().endsWith('.csv');
+      let rows: any[][] = [];
+
+      if (isCsvFile) {
+        const decodedText = new TextDecoder('utf-8').decode(arrayBuffer);
+        rows = parseDelimitedText(decodedText);
+      } else {
+        const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: false });
+        if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+          return { success: false, message: 'File Excel tidak memiliki lembar kerja (sheet).' };
+        }
+
+        // Pick the sheet with the highest recognized header score & at least 2 rows
+        let bestSheetRows: any[][] = [];
+        let bestSheetRank = -1;
+
+        for (const sName of workbook.SheetNames) {
+          const sObj = workbook.Sheets[sName];
+          const sRows: any[][] = XLSX.utils.sheet_to_json(sObj, { header: 1, defval: '' });
+          if (!sRows || sRows.length < 2) continue;
+          let sheetBestHeaderScore = 0;
+          for (let r = 0; r < Math.min(10, sRows.length); r++) {
+            const candidate = sRows[r];
+            if (!Array.isArray(candidate)) continue;
+            let rowScore = 0;
+            const tmpAssigned = new Set<string>();
+            candidate.forEach((cell) => {
+              if (classifyMetadataHeader(cell)) rowScore += 2;
+              else {
+                const matchedInd = findMatchingIndicatorId(cell, tmpAssigned);
+                if (matchedInd) {
+                  tmpAssigned.add(matchedInd);
+                  rowScore += 2;
+                }
+              }
+            });
+            if (rowScore > sheetBestHeaderScore) sheetBestHeaderScore = rowScore;
+          }
+          const rank = sheetBestHeaderScore * 1000 + sRows.length;
+          if (rank > bestSheetRank) {
+            bestSheetRank = rank;
+            bestSheetRows = sRows;
+          }
+        }
+
+        rows =
+          bestSheetRows.length >= 2
+            ? bestSheetRows
+            : XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, defval: '' });
+
+        // Fallback if a CSV/TSV file with .xls/.csv content collapsed into a single column
+        if (
+          rows.length >= 2 &&
+          rows.every((r) => Array.isArray(r) && r.length <= 1) &&
+          rows.slice(0, 3).some((r) => /[;\t]/.test(String(r?.[0] || '')))
+        ) {
+          const decodedText = new TextDecoder('utf-8').decode(arrayBuffer);
+          const delimitedRows = parseDelimitedText(decodedText);
+          if (delimitedRows.length >= 2) {
+            rows = delimitedRows;
+          }
+        }
       }
-      const sheet = workbook.Sheets[sheetName];
-      const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+
       if (!rows || rows.length < 2) {
         return { success: false, message: 'File Excel kosong atau tidak memiliki baris data.' };
       }
 
-      const activeIndicators = indicators.length > 0 ? indicators : INITIAL_INDICATORS;
+      // Auto-detect header row in the first 10 non-empty rows
+      let headerRowIndex = 0;
+      let bestHeaderScore = -1;
+      for (let r = 0; r < Math.min(10, rows.length); r++) {
+        const candidate = rows[r];
+        if (!Array.isArray(candidate) || candidate.every((c) => c === '' || c === null || c === undefined)) {
+          continue;
+        }
+        let score = 0;
+        const tempAssigned = new Set<string>();
+        candidate.forEach((cell) => {
+          if (classifyMetadataHeader(cell)) score += 2;
+          else {
+            const matchedInd = findMatchingIndicatorId(cell, tempAssigned);
+            if (matchedInd) {
+              tempAssigned.add(matchedInd);
+              score += 2;
+            }
+          }
+        });
+        if (score > bestHeaderScore) {
+          bestHeaderScore = score;
+          headerRowIndex = r;
+        }
+      }
+
+      const headerRow = Array.isArray(rows[headerRowIndex]) ? rows[headerRowIndex] : [];
+      const colMap: Partial<Record<HeaderFieldKey, number>> = {};
+      const indicatorColMap = new Map<string, number>();
+      const assignedIndicatorIds = new Set<string>();
+
+      headerRow.forEach((rawCell, colIdx) => {
+        const metaKey = classifyMetadataHeader(rawCell);
+        if (metaKey) {
+          if (colMap[metaKey] === undefined) {
+            colMap[metaKey] = colIdx;
+          }
+          return;
+        }
+        const matchedIndId = findMatchingIndicatorId(rawCell, assignedIndicatorIds);
+        if (matchedIndId) {
+          assignedIndicatorIds.add(matchedIndId);
+          indicatorColMap.set(matchedIndId, colIdx);
+        }
+      });
+
+      // Legacy fallback only when header names could not be recognized at all
+      const hasRecognizedMetadata =
+        colMap.nomorTiket !== undefined ||
+        colMap.namaPetugas !== undefined ||
+        colMap.tanggalSampling !== undefined ||
+        colMap.kategori !== undefined;
+
+      if (!hasRecognizedMetadata && indicatorColMap.size === 0 && headerRow.length >= 11) {
+        colMap.nomorTiket = 0;
+        colMap.tanggalTiket = 1;
+        colMap.kategori = 2;
+        colMap.pokokMasalah = 3;
+        colMap.topikMasalah = 4;
+        colMap.isiKeluhan = 5;
+        colMap.isiJawaban = 6;
+        colMap.rating = 7;
+        colMap.namaPetugas = 8;
+        colMap.tanggalSampling = 9;
+        colMap.qaName = 10;
+        activeIndicators.forEach((ind, idx) => {
+          if (11 + idx < headerRow.length) {
+            indicatorColMap.set(ind.id, 11 + idx);
+          }
+        });
+        if (11 + activeIndicators.length < headerRow.length) {
+          colMap.catatan = 11 + activeIndicators.length;
+        }
+      } else if (
+        hasRecognizedMetadata &&
+        indicatorColMap.size === 0 &&
+        headerRow.length >= 11 + activeIndicators.length
+      ) {
+        // Fallback if metadata columns matched a template file whose indicator headers were customized
+        const usedCols = new Set(Object.values(colMap).filter((v): v is number => v !== undefined));
+        activeIndicators.forEach((ind, idx) => {
+          const candidateIdx = 11 + idx;
+          if (candidateIdx < headerRow.length && !usedCols.has(candidateIdx)) {
+            indicatorColMap.set(ind.id, candidateIdx);
+          }
+        });
+      }
+
+      if (!hasRecognizedMetadata && indicatorColMap.size === 0 && headerRow.length < 4) {
+        return {
+          success: false,
+          message:
+            'Kolom header file Excel tidak terbaca. Pastikan file menggunakan template resmi atau format CSV/XLSX dengan kolom standar.',
+        };
+      }
+
+      // Detect per-indicator column whether values are percentage-scale (0-100) vs scale keys (0-3)
+      const indicatorPercentScale = new Map<string, boolean>();
+      indicatorColMap.forEach((colIdx, indId) => {
+        const rawHeader = String(headerRow[colIdx] || '');
+        let isPercentageColumn = /\(\s*\d+(?:[.,]\d+)?\s*%\s*\)/.test(rawHeader) || /^indikator\b/i.test(rawHeader);
+        if (!isPercentageColumn) {
+          for (let r = headerRowIndex + 1; r < rows.length; r++) {
+            const val = rows[r]?.[colIdx];
+            if (val === '' || val === null || val === undefined) continue;
+            const s = String(val).trim();
+            if (s.endsWith('%')) {
+              isPercentageColumn = true;
+              break;
+            }
+            const n = Number(s.replace(',', '.'));
+            if (!isNaN(n) && n > 3) {
+              isPercentageColumn = true;
+              break;
+            }
+          }
+        }
+        indicatorPercentScale.set(indId, isPercentageColumn);
+      });
 
       const userMapByName = new Map<string, User>();
       users.forEach((u) => userMapByName.set(u.name.trim().toLowerCase(), u));
@@ -2417,24 +2864,39 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       const newEvaluations: SamplingEvaluation[] = [];
       const newTickets: Ticket[] = [];
-      const totalRows = rows.length - 1;
+      const dataStartRow = headerRowIndex + 1;
+      const totalRows = Math.max(1, rows.length - dataStartRow);
 
-      for (let r = 1; r < rows.length; r++) {
+      for (let r = dataStartRow; r < rows.length; r++) {
         const row = rows[r];
         if (!row || !Array.isArray(row) || row.every((c) => c === '' || c === undefined || c === null)) {
           continue;
         }
 
-        const pct = Math.min(85, 20 + Math.round(((r - 1) / totalRows) * 60));
-        if (r % 5 === 0 || r === 1) {
-          onProgress?.(pct, `Memproses baris ${r} dari ${totalRows} (Menghitung nilai indikator)...`);
+        const dataIndex = r - dataStartRow + 1;
+        const pct = Math.min(85, 20 + Math.round((dataIndex / totalRows) * 60));
+        if (dataIndex % 5 === 0 || dataIndex === 1) {
+          onProgress?.(pct, `Memproses baris ${dataIndex} dari ${totalRows} (Menghitung nilai indikator)...`);
         }
+
+        const getCell = (colIdx: number | undefined): any =>
+          colIdx !== undefined && colIdx >= 0 && colIdx < row.length ? row[colIdx] : undefined;
+
+        const readStr = (colIdx: number | undefined, fallback = ''): string => {
+          const val = getCell(colIdx);
+          if (val === undefined || val === null) return fallback;
+          const s = String(val).trim();
+          return s === '' ? fallback : s;
+        };
 
         // Helper to parse dd/mm/yyyy or excel date
         const parseDmyDate = (val: any): string => {
           if (!val) return new Date().toISOString().slice(0, 10);
           if (val instanceof Date && !isNaN(val.getTime())) {
-            return val.toISOString().slice(0, 10);
+            const y = val.getFullYear();
+            const m = String(val.getMonth() + 1).padStart(2, '0');
+            const d = String(val.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
           }
           if (typeof val === 'number') {
             try {
@@ -2453,9 +2915,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const str = String(val).trim();
           const matchDmy = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
           if (matchDmy) {
-            const d = matchDmy[1].padStart(2, '0');
-            const m = matchDmy[2].padStart(2, '0');
+            let p1 = Number(matchDmy[1]);
+            let p2 = Number(matchDmy[2]);
             const y = matchDmy[3];
+            // If month > 12 (MM/DD/YYYY input), swap day and month cleanly
+            if (p2 > 12 && p1 <= 12) {
+              const tmp = p1;
+              p1 = p2;
+              p2 = tmp;
+            }
+            const d = String(Math.min(31, Math.max(1, p1))).padStart(2, '0');
+            const m = String(Math.min(12, Math.max(1, p2))).padStart(2, '0');
             return `${y}-${m}-${d}`;
           }
           if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
@@ -2468,58 +2938,130 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           return new Date().toISOString().slice(0, 10);
         };
 
-        const nomorTiket = String(row[0] || '').trim() || `TKT-${new Date().getFullYear()}-${String(r).padStart(4, '0')}`;
-        const tanggalTiket = parseDmyDate(row[1]);
-        const kategori = cleanCategory(row[2] || 'Informasi');
-        const pokokMasalah = String(row[3] || 'Pelayanan Faskes').trim();
-        const topikMasalah = String(row[4] || 'Layanan Umum').trim();
-        const isiKeluhan = String(row[5] || 'Keluhan peserta dari upload history.').trim();
-        const isiJawaban = String(row[6] || 'Jawaban petugas dari upload history.').trim();
-        const rating = Number(row[7]) || 5;
-        const namaPetugas = String(row[8] || 'Petugas Layanan').trim();
-        const tanggalSampling = parseDmyDate(row[9]);
-        const qaName = String(row[10] || currentUser?.name || 'Quality Assurance').trim();
+        const rawNomorTiket = readStr(colMap.nomorTiket);
+        const nomorTiket =
+          rawNomorTiket || `TKT-${new Date().getFullYear()}-${String(dataIndex).padStart(4, '0')}`;
+        const rawTanggalTiket = getCell(colMap.tanggalTiket);
+        const rawTanggalSampling = getCell(colMap.tanggalSampling);
+        const tanggalTiket = parseDmyDate(rawTanggalTiket || rawTanggalSampling);
+        const tanggalSampling = parseDmyDate(rawTanggalSampling || rawTanggalTiket);
+        const kategori = cleanCategory(readStr(colMap.kategori, 'Informasi'));
+        const pokokMasalah = readStr(colMap.pokokMasalah, 'Pelayanan Faskes');
+        const topikMasalah = readStr(colMap.topikMasalah, 'Layanan Umum');
+        const isiKeluhan = readStr(colMap.isiKeluhan, 'Keluhan peserta dari upload history.');
+        const isiJawaban = readStr(colMap.isiJawaban, 'Jawaban petugas dari upload history.');
+        const rating = normalizeRating(getCell(colMap.rating));
+        const namaPetugas = readStr(colMap.namaPetugas, 'Petugas Layanan');
+        const qaName = readStr(colMap.qaName, currentUser?.name || 'Quality Assurance');
 
-        const scores: IndicatorScore[] = activeIndicators.map((ind, idx) => {
-          const cellVal = row[11 + idx];
-          let scoreNum = 100;
+        const inferClosestNilai = (pctVal: number, options: IndicatorNilaiOption[]): IndicatorNilaiKey => {
+          const numericOpts = options.filter((o) => o.nilai !== 'N/A');
+          const candidates = numericOpts.length > 0 ? numericOpts : options;
+          let best = candidates[0];
+          let minDiff = Infinity;
+          candidates.forEach((opt) => {
+            const diff = Math.abs(getOptionPercentage(opt) - pctVal);
+            if (diff < minDiff) {
+              minDiff = diff;
+              best = opt;
+            }
+          });
+          return best?.nilai || '3';
+        };
+
+        const scores: IndicatorScore[] = activeIndicators.map((ind) => {
+          const options: IndicatorNilaiOption[] =
+            ind.pilihanNilai && ind.pilihanNilai.length > 0 ? ind.pilihanNilai : DEFAULT_NILAI_OPTIONS;
+          const optByKey = new Map<IndicatorNilaiKey, IndicatorNilaiOption>(
+            options.map((o) => [o.nilai, o])
+          );
+          const defaultOpt = optByKey.get('3') || options[options.length - 1];
+          let selectedNilai: IndicatorNilaiKey = defaultOpt?.nilai || '3';
+          let scoreNum = defaultOpt ? getOptionPercentage(defaultOpt) : 100;
+
+          const colIdx = indicatorColMap.get(ind.id);
+          const cellVal = getCell(colIdx);
+          const isPercentCol = indicatorPercentScale.get(ind.id) ?? false;
+
           if (cellVal !== undefined && cellVal !== '' && cellVal !== null) {
-            const strVal = String(cellVal).trim().toUpperCase();
-            if (strVal === 'N/A' || strVal === 'NA' || strVal === '-') {
-              scoreNum = 100;
+            const rawStr = String(cellVal).trim();
+            const upperStr = rawStr.toUpperCase();
+
+            if (upperStr === 'N/A' || upperStr === 'NA' || upperStr === '-' || upperStr === 'TIDAK RELEVAN') {
+              const naOpt = optByKey.get('N/A');
+              selectedNilai = 'N/A';
+              scoreNum = naOpt ? getOptionPercentage(naOpt) : 100;
             } else {
-              const num = Number(cellVal);
-              if (!isNaN(num)) {
-                if (num === 0) scoreNum = 0;
-                else if (num === 1) scoreNum = 33;
-                else if (num === 2) scoreNum = 67;
-                else if (num === 3) scoreNum = 100;
-                else if (num <= 3) {
-                  scoreNum = Math.round((num / 3) * 100);
-                } else if (num <= 5) {
-                  scoreNum = Math.round((num / 5) * 100);
-                } else {
-                  scoreNum = Math.min(100, Math.max(0, num));
+              const nilaiLabelMatch = upperStr.match(/^NILAI\s*(N\/A|0|1|2|3)\b/);
+              if (nilaiLabelMatch) {
+                const matchedKey = nilaiLabelMatch[1] as IndicatorNilaiKey;
+                const matchedOpt = optByKey.get(matchedKey);
+                selectedNilai = matchedKey;
+                scoreNum = matchedOpt ? getOptionPercentage(matchedOpt) : 100;
+              } else if (rawStr.endsWith('%')) {
+                const pctParsed = parseFloat(rawStr.slice(0, -1).replace(',', '.'));
+                if (!isNaN(pctParsed)) {
+                  scoreNum = Math.min(100, Math.max(0, Math.round(pctParsed)));
+                  selectedNilai = inferClosestNilai(scoreNum, options);
+                }
+              } else {
+                const num = Number(rawStr.replace(',', '.'));
+                if (!isNaN(num)) {
+                  if (!isPercentCol && (num === 0 || num === 1 || num === 2 || num === 3)) {
+                    const key = String(num) as IndicatorNilaiKey;
+                    const opt = optByKey.get(key);
+                    selectedNilai = key;
+                    scoreNum = opt ? getOptionPercentage(opt) : num === 0 ? 0 : num === 1 ? 50 : num === 2 ? 75 : 100;
+                  } else if (num >= 0 && num <= 3 && !isPercentCol) {
+                    const roundedKey = String(Math.round(num)) as IndicatorNilaiKey;
+                    const opt = optByKey.get(roundedKey);
+                    selectedNilai = roundedKey;
+                    scoreNum = opt ? getOptionPercentage(opt) : Math.round((num / 3) * 100);
+                  } else {
+                    scoreNum = Math.min(100, Math.max(0, Math.round(num)));
+                    selectedNilai = inferClosestNilai(scoreNum, options);
+                  }
                 }
               }
             }
           }
+
           return {
             indicatorId: ind.id,
             score: scoreNum,
-            notes: `Nilai dari upload Excel: ${cellVal ?? scoreNum}`,
+            selectedNilai,
+            notes: `Nilai dari upload Excel: ${cellVal ?? selectedNilai} (${scoreNum}%)`,
           };
         });
 
-        const catatan = String(row[22] || 'Diimpor dari Excel History & Nilai Akhir.').trim();
+        const rawCatatan = readStr(colMap.catatan);
+        const catatan =
+          rawCatatan && rawCatatan !== '-' ? rawCatatan : 'Diimpor dari Excel History & Nilai Akhir.';
 
         const totalBobot = activeIndicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
         const weightedSum = scores.reduce((acc, s) => {
           const ind = activeIndicators.find((i) => i.id === s.indicatorId);
-          return acc + (s.score * (ind?.bobot || 0));
+          return acc + s.score * (ind?.bobot || 0);
         }, 0);
-        const nilaiAwal = Math.round((weightedSum / totalBobot) * 10) / 10;
-        const nilaiFinal = nilaiAwal;
+        const computedScore = Math.round((weightedSum / totalBobot) * 10) / 10;
+
+        const rawNilaiAwal = getCell(colMap.nilaiAwal);
+        const parsedNilaiAwal =
+          rawNilaiAwal !== undefined && rawNilaiAwal !== '' && !isNaN(Number(rawNilaiAwal))
+            ? Number(rawNilaiAwal)
+            : computedScore;
+        const rawNilaiFinal = getCell(colMap.nilaiFinal);
+        const parsedNilaiFinal =
+          rawNilaiFinal !== undefined && rawNilaiFinal !== '' && !isNaN(Number(rawNilaiFinal))
+            ? Number(rawNilaiFinal)
+            : indicatorColMap.size > 0
+              ? computedScore
+              : parsedNilaiAwal;
+
+        const nilaiAwal = parsedNilaiAwal;
+        const nilaiFinal = parsedNilaiFinal;
+
+        const rawTimPetugas = readStr(colMap.petugasTeam);
 
         // Pastikan namaPetugas terdata di user list & server Firestore
         let petugasObj = userMapByName.get(namaPetugas.toLowerCase());
@@ -2532,8 +3074,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             username: cleanUser,
             role: 'petugas',
             email: `${cleanUser}@bpjskesehatan.go.id`,
-            team: 'TIM 1',
-            nip: `260${String(r).padStart(3, '0')}`,
+            team: rawTimPetugas && rawTimPetugas !== '-' ? formatTeamLabel(rawTimPetugas) : 'TIM 1',
+            nip: `260${String(dataIndex).padStart(3, '0')}`,
             password: 'kualitas99',
             division: 'Unit Layanan Informasi',
           };
@@ -2553,7 +3095,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             role: 'qa',
             email: `${cleanQa}@bpjskesehatan.go.id`,
             team: '',
-            nip: `198${String(r).padStart(4, '0')}`,
+            nip: `198${String(dataIndex).padStart(4, '0')}`,
             password: 'kualitas99',
             division: 'Unit Penjaminan Mutu Layanan',
           };
@@ -2561,7 +3103,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           newUsersToSave.push(qaObj);
         }
 
-        const petugasTeam = formatTeamLabel(petugasObj?.team) || 'TIM 1';
+        const petugasTeam =
+          (rawTimPetugas && rawTimPetugas !== '-' ? formatTeamLabel(rawTimPetugas) : '') ||
+          formatTeamLabel(petugasObj?.team) ||
+          'TIM 1';
         const samplingId = `SMP-IMP-${Date.now()}-${r}`;
 
         const ticket: Ticket = {
@@ -2578,6 +3123,60 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           samplingId,
         };
 
+        const rawAdaSanggahan = readStr(colMap.adaSanggahan).toLowerCase();
+        const rawAlasanSanggahan = readStr(colMap.alasanSanggahan);
+        const rawArgumenPetugas = readStr(colMap.argumenPetugas);
+        const rawStatusPutusan = readStr(colMap.statusPutusan).toUpperCase();
+        const rawCatatanPutusan = readStr(colMap.catatanPutusan);
+        const rawStatus = readStr(colMap.status).toUpperCase();
+
+        const hasRebuttal =
+          rawAdaSanggahan === 'ya' ||
+          (rawAlasanSanggahan !== '' && rawAlasanSanggahan !== '-') ||
+          (rawArgumenPetugas !== '' && rawArgumenPetugas !== '-');
+
+        const sanggahanData: SanggahanData | undefined = hasRebuttal
+          ? {
+              tanggalSanggah: tanggalSampling,
+              alasanSanggahan:
+                rawAlasanSanggahan && rawAlasanSanggahan !== '-' ? rawAlasanSanggahan : 'Sanggahan nilai QA',
+              argumenPetugas:
+                rawArgumenPetugas && rawArgumenPetugas !== '-' ? rawArgumenPetugas : '-',
+              petugasName: petugasObj?.name || namaPetugas,
+            }
+          : undefined;
+
+        const validPutusan =
+          rawStatusPutusan === 'DITERIMA_PENUH' ||
+          rawStatusPutusan === 'DITERIMA_SEBAGIAN' ||
+          rawStatusPutusan === 'DITOLAK'
+            ? rawStatusPutusan
+            : null;
+
+        const keputusanAkhirData: KeputusanAkhirData | undefined = validPutusan
+          ? {
+              tanggalKeputusan: tanggalSampling,
+              qaName: qaObj?.name || qaName,
+              statusPutusan: validPutusan,
+              nilaiAkhir: nilaiFinal,
+              finalScores: scores,
+              catatanPutusanQA:
+                rawCatatanPutusan && rawCatatanPutusan !== '-' ? rawCatatanPutusan : catatan,
+            }
+          : undefined;
+
+        const resolvedStatus: SamplingEvaluation['status'] =
+          rawStatus === 'KEPUTUSAN_AKHIR' ||
+          rawStatus === 'PROSES_SANGGAHAN' ||
+          rawStatus === 'MENUNGGU_REVIEW_PETUGAS' ||
+          rawStatus === 'SELESAI_DITERIMA'
+            ? rawStatus
+            : keputusanAkhirData
+              ? 'KEPUTUSAN_AKHIR'
+              : sanggahanData
+                ? 'PROSES_SANGGAHAN'
+                : 'SELESAI_DITERIMA';
+
         const newEval: SamplingEvaluation = {
           id: samplingId,
           nomorTiket,
@@ -2589,8 +3188,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           scores,
           nilaiAwal,
           catatanAwalQA: catatan,
-          status: 'SELESAI_DITERIMA',
-          nilaiFinal: nilaiAwal,
+          status: resolvedStatus,
+          ...(sanggahanData ? { sanggahan: sanggahanData } : {}),
+          ...(keputusanAkhirData ? { keputusanAkhir: keputusanAkhirData } : {}),
+          nilaiFinal,
           isCalibrated: false,
           history: [
             {
@@ -2598,16 +3199,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               actor: qaObj?.name || qaName,
               role: 'Quality Assurance',
               action: 'Import data history dan nilai akhir via Excel',
-              note: `Catatan QA (${qaObj?.name || qaName}): ${catatan}. Nilai Final: ${nilaiAwal}. Tercatat resmi pada akun Petugas (${petugasObj?.name || namaPetugas}) dan Team Leader (${petugasTeam}).`,
+              note: `Catatan QA (${qaObj?.name || qaName}): ${catatan}. Nilai Final: ${nilaiFinal}. Tercatat resmi pada akun Petugas (${petugasObj?.name || namaPetugas}) dan Team Leader (${petugasTeam}).`,
             },
             {
               timestamp: `${tanggalSampling} 10:00:00`,
               actor: petugasObj?.name || namaPetugas,
               role: 'Petugas',
               action: 'Menerima dan menyetujui hasil sampling',
-              note: `Petugas (${petugasObj?.name || namaPetugas}) menyetujui hasil nilai akhir ${nilaiAwal}.`,
-            }
-          ]
+              note: `Petugas (${petugasObj?.name || namaPetugas}) menyetujui hasil nilai akhir ${nilaiFinal}.`,
+            },
+          ],
         };
 
         newEvaluations.push(newEval);
@@ -2618,35 +3219,28 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { success: false, message: 'Tidak ada baris data valid yang ditemukan pada file Excel.' };
       }
 
-      // Persist to server backend database & broadcast to all connected devices/IPs
-      try {
-        const syncRes = await callServerApi('/sync-state', 'POST', {
-          evaluations: newEvaluations,
-          tickets: newTickets,
-          users: newUsersToSave.length > 0 ? [...users, ...newUsersToSave] : undefined,
-        });
-        if (syncRes && syncRes.success && syncRes.db) {
-          applyServerDb(syncRes.db);
-        }
-      } catch (srvErr) {
-        console.warn('Server sync error during import evaluations:', srvErr);
-      }
+      onProgress?.(90, 'Menyimpan data evaluasi & tiket ke server...');
 
-      // 1. Update evaluations locally and persist bundle to Firestore
-      const updatedEvals = [...newEvaluations, ...evaluations.filter(e => !newEvaluations.some(ne => ne.id === e.id))];
-      setEvaluations(updatedEvals);
-      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(updatedEvals));
-      await saveEvaluationsToFirestore(updatedEvals);
+      // Deduplicate by id and nomorTiket so re-uploading a template replaces matching ticket evaluations cleanly
+      const importedTicketSet = new Set(
+        newEvaluations.map((ne) => ne.nomorTiket.trim().toLowerCase()).filter(Boolean)
+      );
+      const importedIdSet = new Set(newEvaluations.map((ne) => ne.id));
+      const updatedEvals = [
+        ...newEvaluations,
+        ...evaluations.filter(
+          (e) =>
+            !importedIdSet.has(e.id) &&
+            !importedTicketSet.has(String(e.nomorTiket || '').trim().toLowerCase())
+        ),
+      ];
 
-      // 2. Update tickets locally and persist bundle to Firestore
-      const map = new Map(tickets.map((t) => [t.nomorTiket, t]));
-      newTickets.forEach((t) => map.set(t.nomorTiket, t));
-      const allUpdatedTickets = Array.from(map.values());
-      setTickets(allUpdatedTickets);
-      safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(allUpdatedTickets));
-      await saveTicketsToFirestore(allUpdatedTickets, 'append_data');
+      const ticketMap = new Map(tickets.map((t) => [t.nomorTiket, t]));
+      newTickets.forEach((t) => ticketMap.set(t.nomorTiket, t));
+      const allUpdatedTickets = Array.from(ticketMap.values());
 
-      // 3. Update sheetConfig so all devices display the same count
+      const allUpdatedUsers = newUsersToSave.length > 0 ? [...users, ...newUsersToSave] : users;
+
       const now = formatJakartaTime(new Date());
       const dates = allUpdatedTickets.map((t: Ticket) => t.tanggalTiket).filter(Boolean).sort();
       const minDate = dates[0] || '';
@@ -2660,44 +3254,74 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         status: 'success',
         dateRange: computedDateRange,
       };
+
+      // 1. Update local React state & localStorage immediately
+      setEvaluations(updatedEvals);
+      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(updatedEvals));
+
+      setTickets(allUpdatedTickets);
+      safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(allUpdatedTickets));
+
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
       if (newUsersToSave.length > 0) {
-        setUsers((prev) => {
-          const updated = [...prev, ...newUsersToSave];
-          safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(updated));
-          return updated;
+        setUsers(allUpdatedUsers);
+        safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(allUpdatedUsers));
+      }
+
+      // 2. Persist FULL merged state to server backend database so polling & SSE preserve it across all devices/IPs
+      try {
+        await callServerApi('/sync-state', 'POST', {
+          state: {
+            evaluations: updatedEvals,
+            tickets: allUpdatedTickets,
+            sheetConfig: newConfig,
+            ...(newUsersToSave.length > 0 ? { users: allUpdatedUsers } : {}),
+          },
         });
+      } catch (srvErr) {
+        console.warn('Server sync error during import evaluations:', srvErr);
       }
 
-      // Best-effort background Firestore write only if quota is available
-      if (!firestoreQuotaExceededGlobal) {
-        if (newUsersToSave.length > 0) {
-          const userBatchItems = newUsersToSave.map((u) => ({
-            path: 'users',
-            id: u.id,
-            data: u,
+      onProgress?.(95, 'Menyinkronkan ke Cloud Database...');
+
+      // 3. Persist bundles & docs to Firestore (best-effort)
+      try {
+        await saveEvaluationsToFirestore(updatedEvals);
+        await saveTicketsToFirestore(allUpdatedTickets, 'append_data');
+        safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+
+        if (!firestoreQuotaExceededGlobal) {
+          if (newUsersToSave.length > 0) {
+            const userBatchItems = newUsersToSave.map((u) => ({
+              path: 'users',
+              id: u.id,
+              data: u,
+            }));
+            await batchSetDocs(userBatchItems);
+          }
+
+          const batchItems = newEvaluations.map((e) => ({
+            path: 'evaluations',
+            id: e.id,
+            data: e,
           }));
-          await batchSetDocs(userBatchItems);
+          await batchSetDocs(batchItems);
+
+          const ticketBatchItems = newTickets.map((t) => ({
+            path: 'tickets',
+            id: t.nomorTiket,
+            data: t,
+          }));
+          await batchSetDocs(ticketBatchItems);
         }
-
-        const batchItems = newEvaluations.map((e) => ({
-          path: 'evaluations',
-          id: e.id,
-          data: e,
-        }));
-        await batchSetDocs(batchItems);
-
-        const ticketBatchItems = newTickets.map((t) => ({
-          path: 'tickets',
-          id: t.nomorTiket,
-          data: t,
-        }));
-        await batchSetDocs(ticketBatchItems);
+      } catch (fsErr) {
+        console.warn('Firestore sync deferred during Excel import:', fsErr);
       }
+
+      onProgress?.(100, `Berhasil mengimpor ${newEvaluations.length} data.`);
 
       return {
         success: true,

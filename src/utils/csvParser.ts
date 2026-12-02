@@ -665,25 +665,70 @@ export async function parseExcelFile(
   // Small delay so React UI can paint progress smoothly
   await new Promise((r) => setTimeout(r, 60));
 
+  if (file.name.toLowerCase().endsWith('.csv')) {
+    const text = new TextDecoder('utf-8').decode(arrayBuffer).replace(/^\uFEFF/, '');
+    const csvResult = await parseCSV(text);
+    onProgress?.(100, `Berhasil memproses ${csvResult.data.length} tiket.`);
+    return csvResult;
+  }
+
   const workbook = XLSX.read(arrayBuffer, {
     type: 'array',
-    cellDates: true,
+    cellDates: false,
   });
 
-  const sheetName = workbook.SheetNames[0];
-  if (!sheetName) {
+  if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
     throw new Error('Berkas Excel tidak memiliki sheet/lembar kerja yang valid.');
   }
 
-  onProgress?.(60, `Membaca lembar kerja "${sheetName}"...`);
+  // Pick the sheet with the most recognized standard columns/rows
+  const standardKeySet = new Set([
+    'nomorTiket', 'tanggalTiket', 'kategori', 'pokokMasalah', 'topikMasalah',
+    'isiKeluhan', 'isiJawaban', 'rating', 'namaPetugas'
+  ]);
+  let chosenSheetName = workbook.SheetNames[0];
+  let bestScore = -1;
+
+  for (const sName of workbook.SheetNames) {
+    const sObj = workbook.Sheets[sName];
+    const sRows: any[][] = XLSX.utils.sheet_to_json(sObj, { header: 1, defval: '', blankrows: false });
+    if (!sRows || sRows.length < 2) continue;
+    let maxMatched = 0;
+    for (let r = 0; r < Math.min(6, sRows.length); r++) {
+      const matched = (sRows[r] || [])
+        .map((h) => normalizeColumnKey(String(h || '').trim()))
+        .filter((k) => standardKeySet.has(k)).length;
+      if (matched > maxMatched) maxMatched = matched;
+    }
+    const score = maxMatched * 1000 + sRows.length;
+    if (score > bestScore) {
+      bestScore = score;
+      chosenSheetName = sName;
+    }
+  }
+
+  onProgress?.(60, `Membaca lembar kerja "${chosenSheetName}"...`);
   await new Promise((r) => setTimeout(r, 60));
 
-  const sheet = workbook.Sheets[sheetName];
+  const sheet = workbook.Sheets[chosenSheetName];
   const rows: any[][] = XLSX.utils.sheet_to_json(sheet, {
     header: 1,
     defval: '',
     blankrows: false,
   });
+
+  if (
+    rows.length >= 2 &&
+    rows.every((r) => Array.isArray(r) && r.length <= 1) &&
+    rows.slice(0, 3).some((r) => /[;\t]/.test(String(r?.[0] || '')))
+  ) {
+    const text = new TextDecoder('utf-8').decode(arrayBuffer).replace(/^\uFEFF/, '');
+    const csvResult = await parseCSV(text);
+    if (csvResult.data.length > 0) {
+      onProgress?.(100, `Berhasil memproses ${csvResult.data.length} tiket.`);
+      return csvResult;
+    }
+  }
 
   onProgress?.(85, 'Memetakan 9 kolom standar & menstandarisasi data tiket...');
   await new Promise((r) => setTimeout(r, 60));
