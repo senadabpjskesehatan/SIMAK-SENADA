@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Users,
   Award,
+  Lock,
 } from 'lucide-react';
 
 export const QaRebuttalInboxView: React.FC = () => {
@@ -37,11 +38,20 @@ export const QaRebuttalInboxView: React.FC = () => {
     return evaluations.filter((e) => e.status === 'PROSES_SANGGAHAN');
   }, [evaluations]);
 
+  const isOriginalQaAssessor = (item: SamplingEvaluation): boolean => {
+    if (!currentUser) return false;
+    const matchById = Boolean(item.qaId && currentUser.id && item.qaId === currentUser.id);
+    const matchByName = Boolean(
+      item.qaName &&
+        currentUser.name &&
+        item.qaName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()
+    );
+    return matchById || matchByName;
+  };
+
   // Rebuttals targeted to the currently logged in QA
   const myRebuttals = useMemo(() => {
-    return pendingRebuttals.filter(
-      (e) => !!currentUser && (e.qaId === currentUser.id || e.qaName.toLowerCase() === currentUser.name.toLowerCase())
-    );
+    return pendingRebuttals.filter((e) => isOriginalQaAssessor(e));
   }, [pendingRebuttals, currentUser]);
 
   // QA Filter: 'mine' (Sanggahan untuk Saya) vs 'all' (Semua Sanggahan)
@@ -49,7 +59,7 @@ export const QaRebuttalInboxView: React.FC = () => {
 
   const displayedRebuttals = useMemo(() => {
     if (qaScope === 'mine') {
-      return myRebuttals.length > 0 ? myRebuttals : pendingRebuttals;
+      return myRebuttals;
     }
     return pendingRebuttals;
   }, [qaScope, myRebuttals, pendingRebuttals]);
@@ -112,6 +122,9 @@ export const QaRebuttalInboxView: React.FC = () => {
   };
 
   const handleOpenReview = (item: SamplingEvaluation) => {
+    if (!isOriginalQaAssessor(item)) {
+      return;
+    }
     setActiveItem(item);
     setDecisionType('DITERIMA_SEBAGIAN');
     setCatatanPutusan('');
@@ -183,6 +196,11 @@ export const QaRebuttalInboxView: React.FC = () => {
   const handleSubmitDecision = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeItem) return;
+
+    if (!isOriginalQaAssessor(activeItem)) {
+      setErrorMessage(`Hanya asesor QA pemberi nilai awal (${activeItem.qaName}) yang dapat menetapkan nilai akhir sanggahan ini.`);
+      return;
+    }
 
     if (!catatanPutusan.trim() || catatanPutusan.length < 15) {
       setErrorMessage('Mohon berikan catatan pertimbangan putusan akhir QA secara jelas (minimal 15 karakter).');
@@ -328,12 +346,24 @@ export const QaRebuttalInboxView: React.FC = () => {
             <ShieldCheck className="w-6 h-6 text-teal-600" />
           </div>
           <h3 className="text-sm font-bold text-slate-800">
-            Tidak Ada Sanggahan Menunggu Putusan
+            {qaScope === 'mine' && pendingRebuttals.length > 0
+              ? 'Tidak Ada Sanggahan untuk Akun Anda'
+              : 'Tidak Ada Sanggahan Menunggu Putusan'}
           </h3>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Semua sanggahan dari petugas telah diselesaikan dan diputuskan oleh tim Quality Assurance.
+            {qaScope === 'mine' && pendingRebuttals.length > 0
+              ? `Saat ini terdapat ${pendingRebuttals.length} sanggahan masuk yang ditujukan kepada asesor QA lain. Anda dapat melihat daftarnya pada menu Semua Sanggahan.`
+              : 'Semua sanggahan dari petugas telah diselesaikan dan diputuskan oleh tim Quality Assurance.'}
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex items-center justify-center gap-2">
+            {qaScope === 'mine' && pendingRebuttals.length > 0 && (
+              <button
+                onClick={() => setQaScope('all')}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-semibold transition"
+              >
+                Lihat Semua Sanggahan ({pendingRebuttals.length})
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('history')}
               className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition"
@@ -345,12 +375,16 @@ export const QaRebuttalInboxView: React.FC = () => {
       ) : (
         <div className="space-y-4">
           {displayedRebuttals.map((item, idx) => {
-            const isAssignedToMe = !currentUser ? false : (item.qaId === currentUser.id || item.qaName.toLowerCase() === currentUser.name.toLowerCase());
+            const isAssignedToMe = isOriginalQaAssessor(item);
 
             return (
               <div
                 key={`qa-inbox-${item.id}-${idx}`}
-                className="bg-white rounded-xl border border-amber-200/90 shadow-2xs p-5 hover:border-amber-300 transition space-y-4"
+                className={`rounded-xl border shadow-2xs p-5 transition space-y-4 ${
+                  isAssignedToMe
+                    ? 'bg-white border-amber-200/90 hover:border-amber-300'
+                    : 'bg-slate-50/70 border-slate-200'
+                }`}
               >
                 {/* Header */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -452,16 +486,28 @@ export const QaRebuttalInboxView: React.FC = () => {
                   <span className="text-[11px] text-slate-500">
                     {isAssignedToMe
                       ? 'Sanggahan ini masuk ke akun Anda karena Anda yang melakukan sampling pada tiket ini.'
-                      : `Sanggahan ini ditujukan kepada ${item.qaName}.`}
+                      : `Hanya dapat dinilai oleh ${item.qaName || 'QA pemberi nilai awal'} selaku asesor yang memberikan nilai awal.`}
                   </span>
 
-                  <button
-                    onClick={() => handleOpenReview(item)}
-                    className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
-                  >
-                    <Scale className="w-4 h-4" />
-                    Telaah Sanggahan & Tetapkan Nilai Akhir
-                  </button>
+                  {isAssignedToMe ? (
+                    <button
+                      onClick={() => handleOpenReview(item)}
+                      className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <Scale className="w-4 h-4" />
+                      Telaah Sanggahan & Tetapkan Nilai Akhir
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled
+                      title={`Sanggahan ini hanya dapat dinilai oleh ${item.qaName || 'QA penilai awal'}`}
+                      className="w-full sm:w-auto px-4 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 cursor-not-allowed"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      Terkunci (Penilai Awal: {item.qaName || 'QA Lain'})
+                    </button>
+                  )}
                 </div>
               </div>
             );

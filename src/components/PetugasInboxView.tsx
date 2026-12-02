@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { formatJakartaTime } from '../utils/dateUtils';
+import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 import { SamplingEvaluation, SanggahanData } from '../types';
 import {
   Inbox,
@@ -86,21 +87,21 @@ export const PetugasInboxView: React.FC = () => {
     return `15 ${monthNames[targetMonth]} ${targetYear}`;
   };
 
+  const agentTeamMap = useMemo(() => buildAgentTeamMap(users), [users]);
+  const teamLabel = formatTeamLabel(currentUser?.team);
+
   // Filter base evaluations based on role
   const relevantEvaluations = useMemo(() => {
     return evaluations.filter((e) => {
       if (isPetugas && currentUser) {
-        return e.ticket.namaPetugas.toLowerCase() === currentUser.name.toLowerCase();
+        return e.ticket.namaPetugas.trim().toLowerCase() === currentUser.name.trim().toLowerCase();
       }
       if (isTeamLeader && currentUser) {
-        if (currentUser.team) {
-          return e.petugasTeam === currentUser.team;
-        }
-        return true;
+        return isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser.team, agentTeamMap);
       }
       return true;
     });
-  }, [evaluations, isPetugas, isTeamLeader, currentUser]);
+  }, [evaluations, isPetugas, isTeamLeader, currentUser, agentTeamMap]);
 
   // List of agents in the current scope for filter dropdown
   const scopeAgents = useMemo(() => {
@@ -211,16 +212,18 @@ export const PetugasInboxView: React.FC = () => {
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold text-slate-900">
                   {isTeamLeader
-                    ? `Inbox Pengawasan Sampling Tim: ${currentUser?.team || 'Tim Pelayanan'}`
+                    ? `Inbox Pengawasan Sampling Tim: ${teamLabel || 'Belum Ditetapkan'}`
                     : `Inbox Hasil Sampling Petugas (${currentUser?.name || 'Petugas'})`}
                 </h1>
                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${isTeamLeader ? 'bg-amber-100 text-amber-800 border border-amber-200' : 'bg-blue-100 text-blue-800 border border-blue-200'}`}>
-                  {isTeamLeader ? `Team Leader · ${currentUser?.team || 'TIM'}` : `Petugas · ${currentUser?.team || 'TIM'}`}
+                  {isTeamLeader ? `Team Leader · ${teamLabel || 'Belum Ada Tim'}` : `Petugas · ${teamLabel || 'TIM'}`}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {isTeamLeader
-                  ? `Memantau hasil sampling mutu jawaban petugas kelompok ${currentUser?.team || 'TIM'}, status sanggahan ke QA, dan nilai akhir.`
+                  ? teamLabel
+                    ? `Memantau hasil sampling mutu jawaban petugas kelompok ${teamLabel}, status sanggahan ke QA, dan nilai akhir.`
+                    : 'Akun Team Leader Anda belum ditetapkan ke kelompok TIM oleh Admin. Data petugas belum dapat ditampilkan.'
                   : 'Hasil penilaian mutu sampling dari Quality Assurance. Jika tidak disanggah hingga tanggal 15 bulan berikutnya, nilai otomatis menjadi nilai akhir.'}
               </p>
             </div>

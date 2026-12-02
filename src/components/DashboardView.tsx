@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { cleanCategory } from '../utils/csvParser';
+import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 import { DashboardAnalysisView } from './DashboardAnalysisView';
 import { DashboardResetView } from './DashboardResetView';
 import {
@@ -34,34 +35,67 @@ export const DashboardView: React.FC = () => {
     filteredEvaluations,
     setActiveTab,
     currentUser,
+    users,
   } = useApp();
 
   const [dashboardSubTab, setDashboardSubTab] = useState<'ringkasan' | 'analisis' | 'reset'>('ringkasan');
 
   const role = currentUser?.role;
 
-  // List of unique agents (cascading)
+  const teamLabel = formatTeamLabel(currentUser?.team);
+
+  const agentTeamMap = useMemo(() => buildAgentTeamMap(users), [users]);
+
+  // List of unique agents (cascading, strictly scoped to team for Team Leader)
   const agentList = useMemo(() => {
     const set = new Set<string>();
     tickets.forEach((t) => {
+      if (role === 'team_leader' && !isAgentInTeam(t.namaPetugas, undefined, currentUser?.team, agentTeamMap)) {
+        return;
+      }
+      if (role === 'petugas' && currentUser?.name && t.namaPetugas.trim().toLowerCase() !== currentUser.name.trim().toLowerCase()) {
+        return;
+      }
       let match = true;
       if (filters.kategori !== 'all' && t.kategori !== filters.kategori) match = false;
       if (match && t.namaPetugas) set.add(t.namaPetugas);
     });
     return Array.from(set).sort();
-  }, [tickets, filters]);
+  }, [tickets, filters, role, currentUser, agentTeamMap]);
 
   // Real-time KPIs
   const totalTickets = filteredTickets.length;
   const sampledTickets = filteredEvaluations.length;
   const samplingRate = totalTickets > 0 ? Math.round((sampledTickets / totalTickets) * 100) : 0;
 
+  // Scoped evaluations for Rata-rata Nilai Mutu KPI card:
+  // - petugas: hanya evaluasi milik user petugas yang sedang login
+  // - team_leader: hanya evaluasi milik anggota tim yang dipimpin
+  const qualityScoreEvaluations = useMemo(() => {
+    if (role === 'petugas' && currentUser?.name) {
+      const targetName = currentUser.name.trim().toLowerCase();
+      return filteredEvaluations.filter(
+        (e) => e.ticket.namaPetugas.trim().toLowerCase() === targetName
+      );
+    }
+
+    if (role === 'team_leader') {
+      return filteredEvaluations.filter((e) =>
+        isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser?.team, agentTeamMap)
+      );
+    }
+
+    return filteredEvaluations;
+  }, [filteredEvaluations, role, currentUser, agentTeamMap]);
+
+  const qualitySampleCount = qualityScoreEvaluations.length;
+
   // Average Quality Score (based on nilaiFinal)
   const averageQualityScore = useMemo(() => {
-    if (filteredEvaluations.length === 0) return 0;
-    const sum = filteredEvaluations.reduce((acc, curr) => acc + curr.nilaiFinal, 0);
-    return Math.round((sum / filteredEvaluations.length) * 10) / 10;
-  }, [filteredEvaluations]);
+    if (qualityScoreEvaluations.length === 0) return 0;
+    const sum = qualityScoreEvaluations.reduce((acc, curr) => acc + curr.nilaiFinal, 0);
+    return Math.round((sum / qualityScoreEvaluations.length) * 10) / 10;
+  }, [qualityScoreEvaluations]);
 
   // Score Predicate (Ketentuan: Di atas 90 = Lulus [Warna Hijau], Di bawah 90 = Tidak Lulus [Warna Merah])
   const getScorePredicate = (score: number, totalCount?: number) => {
@@ -189,28 +223,32 @@ export const DashboardView: React.FC = () => {
     return { agentPerformance: ranked, totalRankedAgents: ranked.length };
   }, [tickets, evaluations, filteredTickets, filteredEvaluations, filters, role, currentUser]);
 
-  // Performance per Indicator breakdown
+  // Performance per Indicator breakdown (scoped to user for petugas, team for team_leader)
   const indicatorStats = useMemo(() => {
     return indicators.map((ind) => {
       let scoreSum = 0;
       let count = 0;
 
-      filteredEvaluations.forEach((evalItem) => {
-        const found = evalItem.scores.find((s) => s.indicatorId === ind.id);
+      qualityScoreEvaluations.forEach((evalItem) => {
+        const scoreSource =
+          evalItem.keputusanAkhir?.finalScores && evalItem.keputusanAkhir.finalScores.length > 0
+            ? evalItem.keputusanAkhir.finalScores
+            : evalItem.scores;
+        const found = scoreSource.find((s) => s.indicatorId === ind.id);
         if (found) {
           scoreSum += found.score;
           count += 1;
         }
       });
 
-      const avg = count > 0 ? Math.round(scoreSum / count) : 85;
+      const avg = count > 0 ? Math.round(scoreSum / count) : 0;
       return {
         ...ind,
         averageScore: avg,
         evalCount: count,
       };
     });
-  }, [indicators, filteredEvaluations]);
+  }, [indicators, qualityScoreEvaluations]);
 
   // Category Distribution from synced sheet data
   const categoryStats = useMemo(() => {
@@ -247,7 +285,7 @@ export const DashboardView: React.FC = () => {
     };
   }, [filteredTickets]);
 
-  const predicate = getScorePredicate(averageQualityScore, sampledTickets);
+  const predicate = getScorePredicate(averageQualityScore, qualitySampleCount);
 
   return (
     <div className="space-y-6">
@@ -393,7 +431,11 @@ export const DashboardView: React.FC = () => {
         <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-              Rata-rata Nilai Mutu
+              {role === 'petugas'
+                ? 'Rata-rata Nilai Mutu Anda'
+                : role === 'team_leader'
+                ? `Rata-rata Nilai Mutu${teamLabel ? ` (${teamLabel})` : ''}`
+                : 'Rata-rata Nilai Mutu'}
             </span>
             <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center">
               <TrendingUp className="w-4 h-4" />
@@ -401,7 +443,7 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-slate-900">
-              {averageQualityScore > 0 ? averageQualityScore.toFixed(1) : '-'}
+              {qualitySampleCount > 0 ? averageQualityScore.toFixed(1) : '-'}
             </span>
             <span className="text-xs text-slate-400">/ 100</span>
           </div>
@@ -409,7 +451,7 @@ export const DashboardView: React.FC = () => {
             <span className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${predicate.color}`}>
               {predicate.label}
             </span>
-            <span className="text-[11px] text-slate-400">dari {sampledTickets} sampling</span>
+            <span className="text-[11px] text-slate-400">dari {qualitySampleCount} sampling</span>
           </div>
         </div>
 
@@ -513,11 +555,17 @@ export const DashboardView: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-900">
                 {role === 'petugas'
                   ? 'Peringkat & Kinerja Mutu Jawaban Anda'
+                  : role === 'team_leader'
+                  ? `Peringkat & Kinerja Mutu Jawaban Petugas${teamLabel ? ` (${teamLabel})` : ''}`
                   : 'Peringkat & Kinerja Mutu Jawaban Petugas'}
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 {role === 'petugas'
                   ? `Menampilkan peringkat pribadi Anda${totalRankedAgents > 0 ? ` dari ${totalRankedAgents} petugas` : ''} setelah rekonsiliasi sanggahan QA`
+                  : role === 'team_leader'
+                  ? teamLabel
+                    ? `Menampilkan peringkat petugas anggota ${teamLabel} setelah rekonsiliasi sanggahan QA`
+                    : 'Akun Team Leader Anda belum ditetapkan ke kelompok TIM oleh Admin.'
                   : 'Nilai akhir resmi setelah rekonsiliasi sanggahan QA'}
               </p>
             </div>
@@ -624,9 +672,21 @@ export const DashboardView: React.FC = () => {
           <div>
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h3 className="text-sm font-bold text-slate-900">Capaian per Indikator Mutu</h3>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {role === 'petugas'
+                    ? 'Capaian per Indikator Mutu Anda'
+                    : role === 'team_leader'
+                    ? `Capaian per Indikator Mutu${teamLabel ? ` (${teamLabel})` : ''}`
+                    : 'Capaian per Indikator Mutu'}
+                </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Distribusi nilai berdasarkan bobot indikator aktif
+                  {role === 'petugas'
+                    ? 'Distribusi nilai pribadi Anda berdasarkan bobot indikator aktif'
+                    : role === 'team_leader'
+                    ? teamLabel
+                      ? `Distribusi nilai ${teamLabel} berdasarkan bobot indikator aktif`
+                      : 'Akun Team Leader Anda belum ditetapkan ke kelompok TIM oleh Admin'
+                    : 'Distribusi nilai berdasarkan bobot indikator aktif'}
                 </p>
               </div>
               {role === 'qa' && (
@@ -650,13 +710,15 @@ export const DashboardView: React.FC = () => {
                       <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.2 rounded">
                         Bobot {ind.bobot}%
                       </span>
-                      <span className="font-bold text-slate-900">{ind.averageScore}</span>
+                      <span className="font-bold text-slate-900">
+                        {ind.evalCount > 0 ? ind.averageScore : '-'}
+                      </span>
                     </div>
                   </div>
                   <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
                     <div
                       className="bg-teal-600 h-2 rounded-full transition-all duration-300"
-                      style={{ width: `${ind.averageScore}%` }}
+                      style={{ width: `${ind.evalCount > 0 ? ind.averageScore : 0}%` }}
                     ></div>
                   </div>
                 </div>

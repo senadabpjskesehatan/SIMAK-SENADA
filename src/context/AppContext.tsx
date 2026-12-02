@@ -41,6 +41,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebaseConfig';
 import { formatJakartaTime } from '../utils/dateUtils';
+import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 
 const cleanFirestoreData = (obj: any): any => {
   if (obj === null || typeof obj !== 'object') {
@@ -2262,6 +2263,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     isAiEvaluated?: boolean;
     aiAnalysis?: SamplingEvaluation['aiAnalysis'];
   }): SamplingEvaluation => {
+    const normalizedTicketNo = (ticket.nomorTiket || '').trim().toLowerCase();
+    const existingEval = evaluations.find(
+      (e) => (e.nomorTiket || e.ticket?.nomorTiket || '').trim().toLowerCase() === normalizedTicketNo
+    );
+    if (existingEval) {
+      setTickets((prev) =>
+        prev.map((t) =>
+          (t.nomorTiket || '').trim().toLowerCase() === normalizedTicketNo
+            ? { ...t, sampled: true, samplingId: existingEval.id }
+            : t
+        )
+      );
+      return existingEval;
+    }
+
     const totalBobot = indicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
     const weightedSum = scores.reduce((acc, s) => {
       const ind = indicators.find((i) => i.id === s.indicatorId);
@@ -2274,9 +2290,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     // Resolve petugas team from users list
     const petugasObj = users.find(
-      (u) => u.name.toLowerCase() === ticket.namaPetugas.toLowerCase()
+      (u) => u.name.trim().toLowerCase() === ticket.namaPetugas.trim().toLowerCase()
     );
-    const petugasTeam = petugasObj?.team || 'TIM 1';
+    const petugasTeam = formatTeamLabel(petugasObj?.team) || 'TIM 1';
 
     const newEvaluation: SamplingEvaluation = {
       id: samplingId,
@@ -2545,7 +2561,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           newUsersToSave.push(qaObj);
         }
 
-        const petugasTeam = petugasObj?.team || 'TIM 1';
+        const petugasTeam = formatTeamLabel(petugasObj?.team) || 'TIM 1';
         const samplingId = `SMP-IMP-${Date.now()}-${r}`;
 
         const ticket: Ticket = {
@@ -2912,20 +2928,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [calibrations, calibrationFilters]);
 
+  const agentTeamMap = useMemo(() => buildAgentTeamMap(users), [users]);
+
   // Counters for UI Badges
   const pendingPetugasCount = useMemo(() => {
     if (!currentUser) return 0;
     return evaluations.filter((e) => {
       if (e.status !== 'MENUNGGU_REVIEW_PETUGAS') return false;
       if (currentUser.role === 'petugas') {
-        return e.ticket.namaPetugas.toLowerCase() === currentUser.name.toLowerCase();
+        return e.ticket.namaPetugas.trim().toLowerCase() === currentUser.name.trim().toLowerCase();
       }
       if (currentUser.role === 'team_leader') {
-        return currentUser.team ? e.petugasTeam === currentUser.team : true;
+        return isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser.team, agentTeamMap);
       }
       return true;
     }).length;
-  }, [evaluations, currentUser]);
+  }, [evaluations, currentUser, agentTeamMap]);
 
   const pendingQaRebuttalCount = useMemo(() => {
     if (!currentUser) return 0;
@@ -2941,6 +2959,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Filtered Tickets
   const filteredTickets = useMemo(() => {
     return tickets.filter((t) => {
+      if (currentUser?.role === 'team_leader') {
+        if (!isAgentInTeam(t.namaPetugas, undefined, currentUser.team, agentTeamMap)) {
+          return false;
+        }
+      }
       if (filters.namaPetugas !== 'all' && t.namaPetugas !== filters.namaPetugas) {
         return false;
       }
@@ -2964,11 +2987,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       return true;
     });
-  }, [tickets, filters]);
+  }, [tickets, filters, currentUser, agentTeamMap]);
 
   // Filtered Evaluations
   const filteredEvaluations = useMemo(() => {
     return evaluations.filter((e) => {
+      if (currentUser?.role === 'team_leader') {
+        if (!isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser.team, agentTeamMap)) {
+          return false;
+        }
+      }
       if (filters.namaPetugas !== 'all' && e.ticket.namaPetugas !== filters.namaPetugas) {
         return false;
       }
@@ -2995,7 +3023,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       return true;
     });
-  }, [evaluations, filters]);
+  }, [evaluations, filters, currentUser, agentTeamMap]);
 
   // Clear all default/stored tickets, evaluations, and calibrations
   const clearAllData = () => {

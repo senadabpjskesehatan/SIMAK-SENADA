@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
+import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam, normalizeTeamName } from '../utils/teamUtils';
 import {
   Sparkles,
   TrendingDown,
@@ -17,14 +18,17 @@ import {
 } from 'lucide-react';
 
 export const DashboardAnalysisView: React.FC = () => {
-  const { filteredEvaluations, evaluations, indicators, currentUser } = useApp();
+  const { evaluations, indicators, currentUser, users } = useApp();
 
   const isPetugas = currentUser?.role === 'petugas';
   const isTeamLeader = currentUser?.role === 'team_leader';
 
+  const agentTeamMap = useMemo(() => buildAgentTeamMap(users), [users]);
+  const userTeamToken = normalizeTeamName(currentUser?.team);
+
   // Filters for analysis
   const [periodFilter, setPeriodFilter] = useState('all'); // 'all', 'YYYY-MM'
-  const [teamFilter, setTeamFilter] = useState('all'); // 'all', 'TIM 1' ...
+  const [teamFilter, setTeamFilter] = useState('all'); // 'all', normalized team token e.g. '1'..'6'
   const [categoryFilter, setCategoryFilter] = useState('all'); // 'all', 'Informasi', 'Permintaan', 'Pengaduan'
   const [agentFilter, setAgentFilter] = useState('all'); // 'all', agent name
 
@@ -32,71 +36,90 @@ export const DashboardAnalysisView: React.FC = () => {
   useEffect(() => {
     if (isPetugas && currentUser?.name) {
       setAgentFilter(currentUser.name);
-    } else if (isTeamLeader && currentUser?.team) {
-      setTeamFilter(currentUser.team);
+      setTeamFilter('all');
+    } else if (isTeamLeader) {
+      setTeamFilter(userTeamToken || 'all');
+      setAgentFilter('all');
     }
-  }, [currentUser, isPetugas, isTeamLeader]);
+  }, [currentUser, isPetugas, isTeamLeader, userTeamToken]);
 
-  // Unique list values for filters
+  // Base role-scoped evaluations so Team Leader never sees data/options from other teams
+  const roleScopedEvaluations = useMemo(() => {
+    return evaluations.filter((e) => {
+      if (isPetugas && currentUser) {
+        return e.ticket.namaPetugas.trim().toLowerCase() === currentUser.name.trim().toLowerCase();
+      }
+      if (isTeamLeader && currentUser) {
+        return isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser.team, agentTeamMap);
+      }
+      if (currentUser?.role === 'qa') {
+        return e.qaId === currentUser.id || e.qaName.trim().toLowerCase() === (currentUser.name || '').trim().toLowerCase();
+      }
+      return true;
+    });
+  }, [evaluations, isPetugas, isTeamLeader, currentUser, agentTeamMap]);
+
+  // Unique list values for filters (derived strictly from roleScopedEvaluations)
   const periodList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
+    roleScopedEvaluations.forEach((e) => {
       if (e.tanggalSampling) {
         set.add(e.tanggalSampling.slice(0, 7));
       }
     });
     return Array.from(set).sort().reverse();
-  }, [evaluations]);
+  }, [roleScopedEvaluations]);
 
   const teamList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
-      if (e.petugasTeam) set.add(e.petugasTeam);
+    if (isTeamLeader) {
+      if (userTeamToken) set.add(userTeamToken);
+      return Array.from(set);
+    }
+    roleScopedEvaluations.forEach((e) => {
+      const token =
+        agentTeamMap.get(e.ticket?.namaPetugas?.trim().toLowerCase() || '') ||
+        normalizeTeamName(e.petugasTeam);
+      if (token) set.add(token);
     });
     return Array.from(set).sort();
-  }, [evaluations]);
+  }, [roleScopedEvaluations, isTeamLeader, userTeamToken, agentTeamMap]);
 
   const categoryList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
+    roleScopedEvaluations.forEach((e) => {
       if (e.ticket?.kategori) set.add(e.ticket.kategori);
     });
     return Array.from(set).sort();
-  }, [evaluations]);
+  }, [roleScopedEvaluations]);
 
   const agentList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
-      if (isTeamLeader && currentUser?.team && e.petugasTeam !== currentUser.team) return;
-      if (teamFilter !== 'all' && e.petugasTeam !== teamFilter) return;
+    roleScopedEvaluations.forEach((e) => {
+      if (!isTeamLeader && teamFilter !== 'all') {
+        const evalTeam =
+          agentTeamMap.get(e.ticket?.namaPetugas?.trim().toLowerCase() || '') ||
+          normalizeTeamName(e.petugasTeam);
+        if (evalTeam !== normalizeTeamName(teamFilter)) return;
+      }
       if (e.ticket?.namaPetugas) set.add(e.ticket.namaPetugas);
     });
     return Array.from(set).sort();
-  }, [evaluations, teamFilter, isTeamLeader, currentUser]);
+  }, [roleScopedEvaluations, teamFilter, isTeamLeader, agentTeamMap]);
 
-  // Apply filters
+  // Apply user-selected filters on top of roleScopedEvaluations
   const analyzedEvaluations = useMemo(() => {
-    return evaluations.filter((e) => {
-      // Role restrictions
-      if (isPetugas && currentUser) {
-        if (e.ticket.namaPetugas.toLowerCase() !== currentUser.name.toLowerCase()) {
-          return false;
-        }
-      } else if (isTeamLeader && currentUser) {
-        if (currentUser.team && e.petugasTeam !== currentUser.team) {
-          return false;
-        }
-      } else if (currentUser?.role === 'qa') {
-        if (e.qaId !== currentUser.id && e.qaName.toLowerCase() !== (currentUser?.name || '').toLowerCase()) {
-          return false;
-        }
-      }
-
+    return roleScopedEvaluations.filter((e) => {
       if (periodFilter !== 'all' && (!e.tanggalSampling || !e.tanggalSampling.startsWith(periodFilter))) {
         return false;
       }
-      if (teamFilter !== 'all' && e.petugasTeam !== teamFilter) {
-        return false;
+      if (!isTeamLeader && teamFilter !== 'all') {
+        const evalTeam =
+          agentTeamMap.get(e.ticket?.namaPetugas?.trim().toLowerCase() || '') ||
+          normalizeTeamName(e.petugasTeam);
+        if (evalTeam !== normalizeTeamName(teamFilter)) {
+          return false;
+        }
       }
       if (categoryFilter !== 'all' && e.ticket?.kategori !== categoryFilter) {
         return false;
@@ -106,7 +129,7 @@ export const DashboardAnalysisView: React.FC = () => {
       }
       return true;
     });
-  }, [evaluations, periodFilter, teamFilter, categoryFilter, agentFilter, currentUser, isPetugas, isTeamLeader]);
+  }, [roleScopedEvaluations, periodFilter, teamFilter, categoryFilter, agentFilter, isTeamLeader, agentTeamMap]);
 
   // 1. Weak Indicator Analysis
   const indicatorAnalysis = useMemo(() => {
@@ -265,17 +288,18 @@ export const DashboardAnalysisView: React.FC = () => {
             <select
               value={teamFilter}
               onChange={(e) => setTeamFilter(e.target.value)}
-              disabled={isTeamLeader && Boolean(currentUser?.team)}
+              disabled={isTeamLeader}
               className={`w-full border rounded-lg px-3 py-1.5 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-teal-500 ${
-                isTeamLeader && currentUser?.team
+                isTeamLeader
                   ? 'bg-slate-100 text-slate-500 cursor-not-allowed border-slate-200'
                   : 'bg-slate-50 text-slate-800 border-slate-200'
               }`}
             >
-              <option value="all">Semua Tim (1 - 6)</option>
+              {!isTeamLeader && <option value="all">Semua Tim (1 - 6)</option>}
+              {isTeamLeader && !userTeamToken && <option value="all">Tim Belum Ditetapkan</option>}
               {teamList.map((t, idx) => (
                 <option key={`anal-t-${t}-${idx}`} value={t}>
-                  TIM {t}
+                  {formatTeamLabel(t)}
                 </option>
               ))}
             </select>

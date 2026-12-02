@@ -29,6 +29,7 @@ import {
 export const SamplingView: React.FC = () => {
   const {
     tickets,
+    evaluations,
     indicators,
     createSamplingEvaluation,
     evaluateTicketWithAI,
@@ -37,15 +38,13 @@ export const SamplingView: React.FC = () => {
   } = useApp();
 
   // 4 Required Filter states: Nama Petugas, Kategori, Pokok Masalah, Topik Masalah
-  // 4 Required Filter states: Nama Petugas, Kategori, Pokok Masalah, Topik Masalah
   const [selectedAgent, setSelectedAgent] = useState('all');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [selectedPokokMasalah, setSelectedPokokMasalah] = useState('all');
   const [selectedTopikMasalah, setSelectedTopikMasalah] = useState('all');
-  const [filterSampled, setFilterSampled] = useState<'unsampled' | 'sampled' | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Default: display all matching tickets immediately so no data is hidden
+  // Default: display all matching unsampled tickets immediately
   const [sampledTicketsList, setSampledTicketsList] = useState<Ticket[]>([]);
   const [hasSampledClicked, setHasSampledClicked] = useState(true);
 
@@ -62,14 +61,29 @@ export const SamplingView: React.FC = () => {
   // Success message after submission
   const [successToast, setSuccessToast] = useState<{ show: boolean; ticketNo: string; agent: string } | null>(null);
 
-  // Symmetrical cascading matcher: checks if ticket matches all OTHER active filters
+  // Set of ticket numbers that already have a sampling evaluation
+  const sampledNomorTiketSet = useMemo(() => {
+    const set = new Set<string>();
+    evaluations.forEach((e) => {
+      const no = (e.nomorTiket || e.ticket?.nomorTiket || '').trim().toLowerCase();
+      if (no) set.add(no);
+    });
+    return set;
+  }, [evaluations]);
+
+  const isTicketAlreadySampled = (t: Ticket): boolean => {
+    if (t.sampled) return true;
+    const no = (t.nomorTiket || '').trim().toLowerCase();
+    return Boolean(no && sampledNomorTiketSet.has(no));
+  };
+
+  // Symmetrical cascading matcher: checks if ticket is unsampled and matches all OTHER active filters
   const ticketMatchesFilters = (
     t: Ticket,
     excludeKey?: 'agent' | 'category' | 'pokok' | 'topik'
   ) => {
-    // 1. Sampling status filter
-    if (filterSampled === 'unsampled' && t.sampled) return false;
-    if (filterSampled === 'sampled' && !t.sampled) return false;
+    // 1. Never show tickets that have already received a sampling score
+    if (isTicketAlreadySampled(t)) return false;
 
     // 2. Nama Petugas
     if (excludeKey !== 'agent' && selectedAgent !== 'all') {
@@ -113,7 +127,7 @@ export const SamplingView: React.FC = () => {
         label: `${name} (${counts[name]})`,
         count: counts[name],
       }));
-  }, [tickets, selectedCategory, selectedPokokMasalah, selectedTopikMasalah, filterSampled]);
+  }, [tickets, selectedCategory, selectedPokokMasalah, selectedTopikMasalah, sampledNomorTiketSet]);
 
   // 2. Available Category options (cascading with Agent, Pokok Masalah, Topik Masalah, filterSampled)
   // Only shows categories that actually exist in the matching data!
@@ -141,7 +155,7 @@ export const SamplingView: React.FC = () => {
         label: `${cat} (${counts[cat]})`,
         count: counts[cat],
       }));
-  }, [tickets, selectedAgent, selectedPokokMasalah, selectedTopikMasalah, filterSampled]);
+  }, [tickets, selectedAgent, selectedPokokMasalah, selectedTopikMasalah, sampledNomorTiketSet]);
 
   // 3. Available Pokok Masalah options (cascading with Agent, Category, Topik Masalah, filterSampled)
   const pokokMasalahOptions = useMemo(() => {
@@ -162,7 +176,7 @@ export const SamplingView: React.FC = () => {
         label: `${pm} (${counts[pm]})`,
         count: counts[pm],
       }));
-  }, [tickets, selectedAgent, selectedCategory, selectedTopikMasalah, filterSampled]);
+  }, [tickets, selectedAgent, selectedCategory, selectedTopikMasalah, sampledNomorTiketSet]);
 
   // 4. Available Topik Masalah options (cascading with Agent, Category, Pokok Masalah, filterSampled)
   const topikMasalahOptions = useMemo(() => {
@@ -183,7 +197,7 @@ export const SamplingView: React.FC = () => {
         label: `${tm} (${counts[tm]})`,
         count: counts[tm],
       }));
-  }, [tickets, selectedAgent, selectedCategory, selectedPokokMasalah, filterSampled]);
+  }, [tickets, selectedAgent, selectedCategory, selectedPokokMasalah, sampledNomorTiketSet]);
 
   // Auto-reset dependent filter values if they are no longer in the cascading options list
   useEffect(() => {
@@ -243,7 +257,7 @@ export const SamplingView: React.FC = () => {
 
       return true;
     });
-  }, [tickets, filterSampled, selectedAgent, selectedCategory, selectedPokokMasalah, selectedTopikMasalah, searchQuery]);
+  }, [tickets, sampledNomorTiketSet, selectedAgent, selectedCategory, selectedPokokMasalah, selectedTopikMasalah, searchQuery]);
 
   const matchingTicketsCount = matchingTickets.length;
 
@@ -263,11 +277,15 @@ export const SamplingView: React.FC = () => {
     setHasSampledClicked(true);
   };
 
-  // Displayed tickets: show sampled list if generated, otherwise matching tickets so no data is hidden
+  // Displayed tickets: filter out any ticket that has since received a sampling score
+  const unsampledSampledList = useMemo(() => {
+    return sampledTicketsList.filter((t) => !isTicketAlreadySampled(t));
+  }, [sampledTicketsList, sampledNomorTiketSet]);
+
   const displayedTickets = useMemo(() => {
-    if (sampledTicketsList.length > 0) return sampledTicketsList;
+    if (unsampledSampledList.length > 0) return unsampledSampledList;
     return matchingTickets;
-  }, [matchingTickets, sampledTicketsList]);
+  }, [matchingTickets, unsampledSampledList]);
 
   // Download Excel / CSV for Sampling Data
   const handleDownloadExcel = () => {
@@ -305,6 +323,7 @@ export const SamplingView: React.FC = () => {
 
   // Open scoring modal for a ticket
   const handleOpenScoring = (ticket: Ticket) => {
+    if (isTicketAlreadySampled(ticket)) return;
     setActiveTicket(ticket);
     setIsAiUsed(false);
     setAiAnalysis(null);
@@ -383,7 +402,7 @@ export const SamplingView: React.FC = () => {
 
   // Submit sampling to Petugas Inbox
   const handleSubmitSampling = () => {
-    if (!activeTicket) return;
+    if (!activeTicket || isTicketAlreadySampled(activeTicket)) return;
 
     const formattedScores: IndicatorScore[] = indicators.map((ind) => ({
       indicatorId: ind.id,
@@ -403,9 +422,9 @@ export const SamplingView: React.FC = () => {
     const submittedTicket = activeTicket;
     setActiveTicket(null);
 
-    // Update local sampledTicketsList status
+    // Remove newly sampled ticket from local sampledTicketsList so it is not displayed again
     setSampledTicketsList((prev) =>
-      prev.map((t) => (t.nomorTiket === submittedTicket.nomorTiket ? { ...t, sampled: true } : t))
+      prev.filter((t) => t.nomorTiket !== submittedTicket.nomorTiket)
     );
 
     setSuccessToast({
@@ -609,15 +628,10 @@ export const SamplingView: React.FC = () => {
               />
             </div>
 
-            <select
-              value={filterSampled}
-              onChange={(e) => setFilterSampled(e.target.value as any)}
-              className="text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium"
-            >
-              <option value="all">Semua Status (Disampling & Belum)</option>
-              <option value="unsampled">Belum Disampling</option>
-              <option value="sampled">Sudah Disampling</option>
-            </select>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+              <CheckCircle2 className="w-3.5 h-3.5 text-teal-600" />
+              Hanya Tiket Belum Disampling
+            </span>
 
             {hasActiveFilters && (
               <button
@@ -633,7 +647,7 @@ export const SamplingView: React.FC = () => {
           <div className="text-slate-500 font-medium flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-lg font-semibold">
               <Layers className="w-3.5 h-3.5 text-teal-600" />
-              Tersedia: <strong className="text-teal-700">{matchingTicketsCount}</strong> tiket sesuai filter
+              Tersedia: <strong className="text-teal-700">{matchingTicketsCount}</strong> tiket belum disampling
             </span>
             {hasSampledClicked ? (
               <span className="text-slate-600">

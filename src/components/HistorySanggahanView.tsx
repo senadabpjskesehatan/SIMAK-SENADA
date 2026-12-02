@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { SamplingEvaluation } from '../types';
 import { INITIAL_INDICATORS } from '../data/mockData';
+import { buildAgentTeamMap, isAgentInTeam } from '../utils/teamUtils';
 import * as XLSX from 'xlsx';
 import {
   History,
@@ -22,7 +23,7 @@ import {
 } from 'lucide-react';
 
 export const HistorySanggahanView: React.FC = () => {
-  const { evaluations, indicators, currentUser, importEvaluationsFromExcel } = useApp();
+  const { evaluations, indicators, currentUser, users, importEvaluationsFromExcel } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAgent, setSelectedAgent] = useState('all');
@@ -76,37 +77,42 @@ export const HistorySanggahanView: React.FC = () => {
     }
   };
 
-  // Unique sampling months
+  const agentTeamMap = useMemo(() => buildAgentTeamMap(users), [users]);
+
+  // Base evaluations strictly scoped by user role (petugas: self, team_leader: assigned team only, qa: own evaluations)
+  const roleScopedEvaluations = useMemo(() => {
+    return evaluations.filter((e) => {
+      if (currentUser?.role === 'petugas') {
+        return e.ticket.namaPetugas.trim().toLowerCase() === (currentUser.name || '').trim().toLowerCase();
+      }
+      if (currentUser?.role === 'team_leader') {
+        return isAgentInTeam(e.ticket.namaPetugas, e.petugasTeam, currentUser.team, agentTeamMap);
+      }
+      if (currentUser?.role === 'qa') {
+        return (
+          e.qaId === currentUser.id ||
+          e.qaName.trim().toLowerCase() === (currentUser.name || '').trim().toLowerCase()
+        );
+      }
+      return true;
+    });
+  }, [evaluations, currentUser, agentTeamMap]);
+
+  // Unique sampling months (scoped by role)
   const samplingMonthList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
+    roleScopedEvaluations.forEach((e) => {
       if (e.tanggalSampling) {
         const m = e.tanggalSampling.slice(0, 7); // YYYY-MM
         if (m) set.add(m);
       }
     });
     return Array.from(set).sort().reverse();
-  }, [evaluations]);
+  }, [roleScopedEvaluations]);
 
   // Filtered list
   const filteredList = useMemo(() => {
-    return evaluations.filter((e) => {
-      // Role restrictions
-      if (currentUser?.role === 'petugas') {
-        if (e.ticket.namaPetugas.toLowerCase() !== (currentUser?.name || '').toLowerCase()) {
-          return false;
-        }
-      } else if (currentUser?.role === 'team_leader') {
-        if (currentUser?.team && e.petugasTeam !== currentUser.team) {
-          return false;
-        }
-      } else if (currentUser?.role === 'qa') {
-        // QA only sees data evaluated by themselves
-        if (e.qaId !== currentUser.id && e.qaName.toLowerCase() !== (currentUser?.name || '').toLowerCase()) {
-          return false;
-        }
-      }
-
+    return roleScopedEvaluations.filter((e) => {
       if (selectedAgent !== 'all' && e.ticket.namaPetugas !== selectedAgent) return false;
 
       if (selectedMonth !== 'all') {
@@ -136,16 +142,16 @@ export const HistorySanggahanView: React.FC = () => {
 
       return true;
     });
-  }, [evaluations, selectedAgent, selectedMonth, selectedStatus, searchQuery, currentUser]);
+  }, [roleScopedEvaluations, selectedAgent, selectedMonth, selectedStatus, searchQuery]);
 
-  // Unique agents
+  // Unique agents (strictly scoped by role so Team Leader only sees their team's agents)
   const agentList = useMemo(() => {
     const set = new Set<string>();
-    evaluations.forEach((e) => {
+    roleScopedEvaluations.forEach((e) => {
       if (e.ticket.namaPetugas) set.add(e.ticket.namaPetugas);
     });
     return Array.from(set).sort();
-  }, [evaluations]);
+  }, [roleScopedEvaluations]);
 
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 20;
