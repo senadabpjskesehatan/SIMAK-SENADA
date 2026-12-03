@@ -47,7 +47,6 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebaseConfig';
-import { User as FirebaseUser } from 'firebase/auth';
 import { formatJakartaTime } from '../utils/dateUtils';
 import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 import {
@@ -225,7 +224,7 @@ interface AppContextType {
   deleteDriveSyncBackup: () => Promise<{ success: boolean; message: string }>;
 
   // Google Drive Auth & Pending Sync State
-  driveUser: FirebaseUser | null;
+  driveUser: { email?: string; displayName?: string; photoURL?: string } | null;
   driveTokenActive: boolean;
   hasPendingDriveSync: boolean;
   connectGoogleDrive: () => Promise<{ success: boolean; message: string }>;
@@ -760,7 +759,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [sheetConfig]);
 
   // Shared Google Drive OAuth state & pending cloud save indicator
-  const [driveUser, setDriveUser] = useState<FirebaseUser | null>(null);
+  const [driveUser, setDriveUser] = useState<{ email?: string; displayName?: string; photoURL?: string } | null>(null);
   const [driveTokenActive, setDriveTokenActive] = useState<boolean>(() => Boolean(getDriveAccessToken()));
   const [hasPendingDriveSync, setHasPendingDriveSync] = useState<boolean>(
     () => safeStorage.getItem(STORAGE_KEYS.PENDING_DRIVE_SYNC) === 'true'

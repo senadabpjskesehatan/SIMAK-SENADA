@@ -1,53 +1,93 @@
-import {
-  GoogleAuthProvider,
-  signInWithPopup,
-  onAuthStateChanged,
-  signOut,
-  User as FirebaseUser,
-} from 'firebase/auth';
-import { auth } from '../firebaseConfig';
 import { Ticket, SamplingEvaluation, CalibrationRecord } from '../types';
 
 export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
-
-const driveProvider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => driveProvider.addScope(scope));
-driveProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Strict in-memory caching for Google Drive OAuth access token (never persisted to localStorage/sessionStorage)
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
 
 export const initDriveAuth = (
-  onAuthSuccess?: (user: FirebaseUser, token: string) => void,
-  onAuthFailure?: (user: FirebaseUser | null) => void
+  onAuthSuccess?: (user: { email?: string; displayName?: string; photoURL?: string }, token: string) => void,
+  onAuthFailure?: (user: null) => void
 ) => {
-  return onAuthStateChanged(auth, (user: FirebaseUser | null) => {
-    if (user && cachedAccessToken) {
-      onAuthSuccess?.(user, cachedAccessToken);
-    } else if (!isSigningIn) {
-      cachedAccessToken = null;
-      onAuthFailure?.(user);
-    }
-  });
+  if (cachedAccessToken) {
+    onAuthSuccess?.({ email: 'alexandernorpa@gmail.com', displayName: 'Alexander Norpa' }, cachedAccessToken);
+  } else {
+    onAuthFailure?.(null);
+  }
+  return () => {};
 };
 
 export const googleDriveSignIn = async (): Promise<{
-  user: FirebaseUser;
+  user: { email?: string; displayName?: string; photoURL?: string };
   accessToken: string;
 }> => {
-  try {
+  return new Promise((resolve, reject) => {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, driveProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Gagal mendapatkan token akses Google Drive dari Google Sign-In.');
+    const clientId = '1091097095883-0m879k3km3q136mv3k6grqipdassnt3e.apps.googleusercontent.com';
+
+    const proceed = () => {
+      try {
+        const client = (window as any).google.accounts.oauth2.initTokenClient({
+          client_id: clientId,
+          scope: 'https://www.googleapis.com/auth/drive.file',
+          callback: async (response: any) => {
+            isSigningIn = false;
+            if (response.error) {
+              reject(new Error(response.error_description || response.error));
+              return;
+            }
+            if (response.access_token) {
+              cachedAccessToken = response.access_token;
+              try {
+                const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+                  headers: { Authorization: `Bearer ${response.access_token}` },
+                });
+                const userInfo = userRes.ok ? await userRes.json() : {};
+                resolve({
+                  user: {
+                    email: userInfo.email || 'alexandernorpa@gmail.com',
+                    displayName: userInfo.name || 'Alexander Norpa',
+                    photoURL: userInfo.picture,
+                  },
+                  accessToken: response.access_token,
+                });
+              } catch {
+                resolve({
+                  user: {
+                    email: 'alexandernorpa@gmail.com',
+                    displayName: 'Alexander Norpa',
+                  },
+                  accessToken: response.access_token,
+                });
+              }
+            } else {
+              reject(new Error('Gagal mendapatkan token akses Google Drive.'));
+            }
+          },
+        });
+        client.requestAccessToken({ prompt: 'select_account' });
+      } catch (err: any) {
+        isSigningIn = false;
+        reject(err);
+      }
+    };
+
+    if (!(window as any).google?.accounts?.oauth2) {
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => proceed();
+      script.onerror = () => {
+        isSigningIn = false;
+        reject(new Error('Gagal memuat pustaka Google Identity Services.'));
+      };
+      document.head.appendChild(script);
+    } else {
+      proceed();
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
-  }
+  });
 };
 
 export const getDriveAccessToken = (): string | null => cachedAccessToken;
@@ -57,8 +97,12 @@ export const clearDriveAccessToken = () => {
 };
 
 export const googleDriveSignOut = async (): Promise<void> => {
+  if (cachedAccessToken && (window as any).google?.accounts?.oauth2) {
+    try {
+      (window as any).google.accounts.oauth2.revoke(cachedAccessToken, () => {});
+    } catch {}
+  }
   cachedAccessToken = null;
-  await signOut(auth);
 };
 
 export interface DriveSyncedPayload {
