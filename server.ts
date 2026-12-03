@@ -545,6 +545,59 @@ app.all(['/api/proxy-sheet', '/api/data/proxy-sheet', '/proxy-sheet', '/api/prox
   }
 });
 
+// Endpoint 2b: Proxy to fetch shared Google Drive sync file by fileId
+app.all(['/api/proxy-drive', '/api/data/proxy-drive'], async (req, res) => {
+  try {
+    const rawFileId = String(req.query?.fileId || req.body?.fileId || '').trim();
+    if (!rawFileId || !/^[a-zA-Z0-9_-]{8,150}$/.test(rawFileId)) {
+      return res.status(400).json({ success: false, error: 'ID file Google Drive tidak valid.' });
+    }
+
+    const candidateUrls = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(rawFileId)}&export=download&confirm=t`,
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(rawFileId)}`,
+    ];
+
+    const headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+    };
+
+    for (const targetUrl of candidateUrls) {
+      try {
+        const driveRes = await fetch(targetUrl, {
+          headers,
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12000),
+        });
+        const text = await driveRes.text();
+        if (
+          driveRes.ok &&
+          text.trim() &&
+          !text.trim().startsWith('<!DOCTYPE') &&
+          !text.trim().startsWith('<html')
+        ) {
+          return res.json({ success: true, content: text });
+        }
+      } catch {
+        // try next URL
+      }
+    }
+
+    return res.status(403).json({
+      success: false,
+      error: 'File Google Drive belum dapat diakses secara publik atau sudah dihapus.',
+    });
+  } catch (error: any) {
+    console.error('Error proxy-drive:', error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'Gagal mengambil data dari Google Drive.',
+    });
+  }
+});
+
 // ==========================================
 // PERSISTENT SERVER DATABASE & MULTI-USER REALTIME SYNC (SSE)
 // ==========================================

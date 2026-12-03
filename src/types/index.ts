@@ -168,7 +168,16 @@ export interface GoogleSheetConfig {
   lastSyncedAt?: string;
   autoSync: boolean;
   totalSyncedRows: number;
-  status: 'idle' | 'syncing' | 'success' | 'error';
+  totalEvaluations?: number;
+  totalCalibrations?: number;
+  status: 'idle' | 'syncing' | 'success' | 'error' | 'cleared';
   errorMessage?: string;
   dateRange?: string;
+  syncMode?: 'use_data' | 'append_data';
+  syncRevision?: number;
+  syncedBy?: string;
+  driveFileId?: string;
+  driveFileName?: string;
+  driveWebViewLink?: string;
+  driveSyncedAt?: string;
 }
