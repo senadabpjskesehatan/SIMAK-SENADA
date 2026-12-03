@@ -17,7 +17,6 @@ import { GoogleSheetSyncView } from './components/GoogleSheetSyncView';
 import { CalibrationView } from './components/CalibrationView';
 import { UserManagementView } from './components/UserManagementView';
 import { LoginView } from './components/LoginView';
-import { DriveCloudSyncBar } from './components/DriveCloudSyncBar';
 import { UserRole } from './types';
 
 function MainContent() {
@@ -49,9 +48,6 @@ function MainContent() {
     <div className="min-h-screen flex flex-col bg-slate-50/70 text-slate-900">
       {/* Top Header */}
       <Header onOpenLoginModal={() => setIsLoginModalOpen(true)} />
-
-      {/* Global Google Drive Cloud Sync Bar for all roles */}
-      <DriveCloudSyncBar />
 
       {/* Quota Exceeded Notification Banner */}
       {firestoreQuotaExceeded && (
