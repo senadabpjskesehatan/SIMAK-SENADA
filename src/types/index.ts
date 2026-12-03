@@ -176,8 +176,4 @@ export interface GoogleSheetConfig {
   syncMode?: 'use_data' | 'append_data';
   syncRevision?: number;
   syncedBy?: string;
-  driveFileId?: string;
-  driveFileName?: string;
-  driveWebViewLink?: string;
-  driveSyncedAt?: string;
 }

@@ -49,15 +49,6 @@ import {
 import { db } from '../firebaseConfig';
 import { formatJakartaTime } from '../utils/dateUtils';
 import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
-import {
-  initDriveAuth,
-  googleDriveSignIn,
-  googleDriveSignOut,
-  downloadSyncedDataFromDrive,
-  saveSyncedDataToDrive,
-  deleteSyncedFileFromDrive,
-  getDriveAccessToken,
-} from '../utils/googleDriveSync';
 
 const cleanFirestoreData = (obj: any): any => {
   if (obj === null || typeof obj !== 'object') {
@@ -208,27 +199,11 @@ interface AppContextType {
     onProgress?: (percent: number, stepText: string) => void
   ) => Promise<{ success: boolean; message: string; count?: number; error?: string }>;
   clearSyncedData: (
-    scope?: 'unsampled_only' | 'all_synced',
-    alsoDeleteDriveFile?: boolean
+    scope?: 'unsampled_only' | 'all_synced'
   ) => Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }>;
-  saveCurrentSyncToGoogleDrive: () => Promise<{
-    success: boolean;
-    message: string;
-    fileId?: string;
-    webViewLink?: string;
-  }>;
-  loadSyncedFromGoogleDrive: (
-    customFileId?: string
-  ) => Promise<{ success: boolean; message: string; count?: number }>;
+  syncFirebaseCloudData: () => Promise<{ success: boolean; message: string; count?: number }>;
   syncFromRemoteConfig: () => Promise<{ success: boolean; message: string; count?: number }>;
-  deleteDriveSyncBackup: () => Promise<{ success: boolean; message: string }>;
-
-  // Google Drive Auth & Pending Sync State
-  driveUser: { email?: string; displayName?: string; photoURL?: string } | null;
-  driveTokenActive: boolean;
-  hasPendingDriveSync: boolean;
-  connectGoogleDrive: () => Promise<{ success: boolean; message: string }>;
-  disconnectGoogleDrive: () => Promise<void>;
+  isFirebaseSyncing: boolean;
 
   // Sampling Evaluations & Workflow
   evaluations: SamplingEvaluation[];
@@ -304,7 +279,6 @@ const STORAGE_KEYS = {
   CALIBRATIONS: 'senada_calibrations_v11_persistent',
   SHEET: 'senada_sheet_v11_persistent',
   SYNC_REV: 'senada_sync_rev_v11',
-  PENDING_DRIVE_SYNC: 'senada_pending_drive_sync_v11',
 };
 
 // Maximum session duration: 60 minutes (3,600,000 ms)
@@ -674,7 +648,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => unsubscribe();
   }, []);
 
-  // 5. Tickets stored in Google Drive Cloud Sync & localStorage cache (never written to Firestore)
+  // 5. Tickets synced with Firebase Firestore & localStorage cache
   const [tickets, setTickets] = useState<Ticket[]>(() => {
     const saved = safeStorage.getItem(STORAGE_KEYS.TICKETS);
     if (saved) {
@@ -697,7 +671,37 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(tickets));
   }, [tickets]);
 
-  // 6. Sampling Evaluations stored in Google Drive Cloud Sync & localStorage cache (never written to Firestore)
+  // Real-time Firestore listener for tickets dataset
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      doc(db, 'tickets_data', 'current'),
+      (docSnap) => {
+        if (!docSnap.exists()) return;
+        const data = docSnap.data();
+        if (data && Array.isArray(data.tickets)) {
+          const loaded = data.tickets.map((t: Ticket) => ({
+            ...t,
+            kategori: cleanCategory(t.kategori),
+          }));
+          if (loaded.length > 0) {
+            setTickets(loaded);
+            latestTicketsRef.current = loaded;
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(loaded));
+          } else if (data.cleared) {
+            setTickets([]);
+            latestTicketsRef.current = [];
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, '[]');
+          }
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, 'onSnapshot', 'tickets_data/current');
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // 6. Sampling Evaluations synced with Firebase Firestore & localStorage cache
   const [evaluations, setEvaluations] = useState<SamplingEvaluation[]>(() => {
     const saved = safeStorage.getItem(STORAGE_KEYS.EVALUATIONS);
     if (saved) {
@@ -715,7 +719,28 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evaluations));
   }, [evaluations]);
 
-  // 7. Calibrations stored in Google Drive Cloud Sync & localStorage cache (never written to Firestore)
+  // Real-time Firestore listener for sampling evaluations
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'evaluations'),
+      (snapshot) => {
+        const evalList: SamplingEvaluation[] = [];
+        snapshot.forEach((docSnap) => {
+          evalList.push(docSnap.data() as SamplingEvaluation);
+        });
+        evalList.sort((a, b) => (b.tanggalSampling || '').localeCompare(a.tanggalSampling || ''));
+        setEvaluations(evalList);
+        latestEvaluationsRef.current = evalList;
+        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evalList));
+      },
+      (error) => {
+        handleFirestoreError(error, 'onSnapshot', 'evaluations');
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // 7. Calibrations synced with Firebase Firestore & localStorage cache
   const [calibrations, setCalibrations] = useState<CalibrationRecord[]>(() => {
     const saved = safeStorage.getItem(STORAGE_KEYS.CALIBRATIONS);
     if (saved) {
@@ -733,7 +758,28 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calibrations));
   }, [calibrations]);
 
-  // 8. Google Sheet & Drive pointer config synced with Firestore & localStorage cache
+  // Real-time Firestore listener for calibrations
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'calibrations'),
+      (snapshot) => {
+        const calList: CalibrationRecord[] = [];
+        snapshot.forEach((docSnap) => {
+          calList.push(docSnap.data() as CalibrationRecord);
+        });
+        calList.sort((a, b) => (b.tanggalKalibrasi || '').localeCompare(a.tanggalKalibrasi || ''));
+        setCalibrations(calList);
+        latestCalibrationsRef.current = calList;
+        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calList));
+      },
+      (error) => {
+        handleFirestoreError(error, 'onSnapshot', 'calibrations');
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // 8. Google Sheet config synced with Firebase Firestore & localStorage cache
   const [sheetConfig, setSheetConfig] = useState<GoogleSheetConfig>(() => {
     const saved = safeStorage.getItem(STORAGE_KEYS.SHEET);
     if (saved) {
@@ -758,97 +804,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
   }, [sheetConfig]);
 
-  // Shared Google Drive OAuth state & pending cloud save indicator
-  const [driveUser, setDriveUser] = useState<{ email?: string; displayName?: string; photoURL?: string } | null>(null);
-  const [driveTokenActive, setDriveTokenActive] = useState<boolean>(() => Boolean(getDriveAccessToken()));
-  const [hasPendingDriveSync, setHasPendingDriveSync] = useState<boolean>(
-    () => safeStorage.getItem(STORAGE_KEYS.PENDING_DRIVE_SYNC) === 'true'
-  );
-
-  const markPendingDriveSync = useCallback((pending: boolean) => {
-    setHasPendingDriveSync(pending);
-    safeStorage.setItem(STORAGE_KEYS.PENDING_DRIVE_SYNC, pending ? 'true' : 'false');
-  }, []);
-
+  // Real-time Firestore listener for sheet config
   useEffect(() => {
-    const unsubscribe = initDriveAuth(
-      (user) => {
-        setDriveUser(user);
-        setDriveTokenActive(Boolean(getDriveAccessToken()));
+    const unsubscribe = onSnapshot(
+      doc(db, 'config', 'sheetConfig'),
+      (docSnap) => {
+        if (!docSnap.exists()) return;
+        const cfg = docSnap.data() as GoogleSheetConfig;
+        if (!cfg || typeof cfg !== 'object') return;
+        setSheetConfig(cfg);
+        latestSheetConfigRef.current = cfg;
+        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
       },
-      (user) => {
-        setDriveUser(user);
-        setDriveTokenActive(Boolean(getDriveAccessToken()));
+      (error) => {
+        handleFirestoreError(error, 'onSnapshot', 'config/sheetConfig');
       }
     );
     return () => unsubscribe();
   }, []);
 
-  const saveCurrentSyncToGoogleDriveRef = useRef<(() => Promise<{ success: boolean; message: string; fileId?: string; webViewLink?: string }>) | null>(null);
-  const autoDriveSaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
-  const triggerAutoDriveSync = useCallback(() => {
-    const token = getDriveAccessToken();
-    if (!token) return;
-    if (autoDriveSaveTimeoutRef.current) {
-      clearTimeout(autoDriveSaveTimeoutRef.current);
-    }
-    autoDriveSaveTimeoutRef.current = setTimeout(async () => {
-      try {
-        if (saveCurrentSyncToGoogleDriveRef.current) {
-          await saveCurrentSyncToGoogleDriveRef.current();
-        }
-      } catch (err) {
-        console.warn('[AutoDriveSync] Background sync notice:', err);
-      }
-    }, 1000);
-  }, []);
-
-  const connectGoogleDrive = useCallback(async (): Promise<{ success: boolean; message: string }> => {
-    try {
-      const res = await googleDriveSignIn();
-      setDriveUser(res.user);
-      setDriveTokenActive(Boolean(res.accessToken));
-
-      let autoSyncMsg = '';
-      if (
-        latestTicketsRef.current.length > 0 ||
-        latestEvaluationsRef.current.length > 0 ||
-        latestCalibrationsRef.current.length > 0
-      ) {
-        setTimeout(async () => {
-          if (saveCurrentSyncToGoogleDriveRef.current) {
-            try {
-              await saveCurrentSyncToGoogleDriveRef.current();
-            } catch (saveErr) {
-              console.warn('[connectGoogleDrive] auto save notice:', saveErr);
-            }
-          }
-        }, 150);
-        autoSyncMsg = ' Data langsung otomatis tersambung ke Google Drive dan siap diakses lintas perangkat & IP.';
-      }
-
-      return {
-        success: true,
-        message: `Berhasil terhubung ke Google Drive (${res.user.email || 'alexandernorpa@gmail.com'}).${autoSyncMsg}`,
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        message: err?.message || 'Gagal masuk menggunakan akun Google.',
-      };
-    }
-  }, []);
-
-  const disconnectGoogleDrive = useCallback(async (): Promise<void> => {
-    await googleDriveSignOut();
-    setDriveUser(null);
-    setDriveTokenActive(false);
-  }, []);
+  const [isFirebaseSyncing, setIsFirebaseSyncing] = useState(false);
 
   // Refs & remote hydration state for cross-device / cross-IP sync
-  const [isHydratingRemoteSync, setIsHydratingRemoteSync] = useState(false);
-  const isHydratingRef = useRef(false);
+  const [isHydratingRemoteSync] = useState(false);
   const latestTicketsRef = useRef<Ticket[]>(tickets);
   const latestEvaluationsRef = useRef<SamplingEvaluation[]>(evaluations);
   const latestCalibrationsRef = useRef<CalibrationRecord[]>(calibrations);
@@ -1233,254 +1211,71 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     []
   );
 
-  const hydrateFromRemoteConfig = useCallback(
-    async (
-      cfg: GoogleSheetConfig,
-      force = false
-    ): Promise<{ success: boolean; message: string; count?: number }> => {
-      if (!cfg) {
-        return { success: false, message: 'Konfigurasi sinkronisasi tidak tersedia.' };
-      }
-      if (isHydratingRef.current && !force) {
-        return { success: false, message: 'Proses penyegaran data lintas perangkat sedang berjalan.' };
-      }
-
-      const remoteRev = Number(cfg.syncRevision || 0);
-      const lastAppliedRev = Number(safeStorage.getItem(STORAGE_KEYS.SYNC_REV) || '0');
-      const missingLocalEvals = Boolean(cfg.totalEvaluations && cfg.totalEvaluations > 0 && latestEvaluationsRef.current.length === 0);
-      const missingLocalCals = Boolean(cfg.totalCalibrations && cfg.totalCalibrations > 0 && latestCalibrationsRef.current.length === 0);
-      const hasAnyLocalData =
-        latestTicketsRef.current.length > 0 ||
-        latestEvaluationsRef.current.length > 0 ||
-        latestCalibrationsRef.current.length > 0;
-
-      if (!force && remoteRev > 0 && remoteRev <= lastAppliedRev && hasAnyLocalData && !missingLocalEvals && !missingLocalCals) {
-        return {
-          success: true,
-          message: 'Data perangkat sudah sesuai dengan sinkronisasi terbaru.',
-          count: latestTicketsRef.current.length,
-        };
-      }
-
-      const hasDrive = Boolean(cfg.driveFileId && cfg.driveFileId.trim());
-      const hasSheetUrl = Boolean(cfg.url && cfg.url.trim().startsWith('https://'));
-      if (!hasDrive && !hasSheetUrl) {
-        return {
-          success: false,
-          message:
-            'Sumber sinkron belum berupa tautan Google Sheet publik atau file Google Drive. Simpan terlebih dahulu ke Google Drive agar terbaca di perangkat/IP lain.',
-        };
-      }
-
-      isHydratingRef.current = true;
-      setIsHydratingRemoteSync(true);
-
-      try {
-        let incomingTickets: Ticket[] = [];
-        let incomingEvaluations: SamplingEvaluation[] | undefined = undefined;
-        let incomingCalibrations: CalibrationRecord[] | undefined = undefined;
-        let fromDrive = false;
-        let sourceLabel = '';
-
-        // Prioritas 1: Google Drive Cloud Sync JSON (tiket, hasil sampling, dan hasil kalibrasi)
-        if (hasDrive && cfg.driveFileId) {
-          try {
-            const driveData = await downloadSyncedDataFromDrive(cfg.driveFileId, getDriveAccessToken());
-            incomingTickets = Array.isArray(driveData.tickets) ? driveData.tickets : [];
-            incomingEvaluations = Array.isArray(driveData.evaluations) ? driveData.evaluations : undefined;
-            incomingCalibrations = Array.isArray(driveData.calibrations) ? driveData.calibrations : undefined;
-            fromDrive = true;
-            sourceLabel = 'Google Drive Cloud Sync';
-          } catch (driveErr) {
-            console.warn('Hydrate from Drive fallback notice:', driveErr);
-            if (!hasSheetUrl) {
-              throw driveErr;
-            }
+  const syncFirebaseCloudData = useCallback(async (): Promise<{ success: boolean; message: string; count?: number }> => {
+    setIsFirebaseSyncing(true);
+    try {
+      // 1. Fetch tickets dataset from Firebase Firestore
+      const ticketDoc = await getDoc(doc(db, 'tickets_data', 'current'));
+      if (ticketDoc.exists()) {
+        const data = ticketDoc.data();
+        if (data && Array.isArray(data.tickets)) {
+          const loaded = data.tickets.map((t: Ticket) => ({
+            ...t,
+            kategori: cleanCategory(t.kategori),
+          }));
+          if (loaded.length > 0 || data.cleared) {
+            setTickets(loaded);
+            latestTicketsRef.current = loaded;
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(loaded));
           }
         }
-
-        // Prioritas 2: Tautan Google Sheet / Webservice Apps Script (khusus daftar tiket)
-        if (!fromDrive && incomingTickets.length === 0 && hasSheetUrl) {
-          const rawData = await fetchRemoteSheetData(cfg.url);
-          const parsed = await parseCSV(rawData);
-          if (parsed.data.length > 0) {
-            incomingTickets = parsed.data;
-            sourceLabel = 'Tautan Google Sheet';
-          }
-        }
-
-        if (!fromDrive && incomingTickets.length === 0) {
-          return {
-            success: false,
-            message: 'Tidak ditemukan baris tiket valid dari sumber sinkron jarak jauh.',
-          };
-        }
-
-        const nextEvaluations =
-          incomingEvaluations !== undefined ? incomingEvaluations : latestEvaluationsRef.current;
-        const nextCalibrations =
-          incomingCalibrations !== undefined ? incomingCalibrations : latestCalibrationsRef.current;
-
-        if (incomingEvaluations !== undefined) {
-          latestEvaluationsRef.current = nextEvaluations;
-          setEvaluations(nextEvaluations);
-          safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvaluations));
-        }
-
-        if (incomingCalibrations !== undefined) {
-          latestCalibrationsRef.current = nextCalibrations;
-          setCalibrations(nextCalibrations);
-          safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(nextCalibrations));
-        }
-
-        let nextTickets = latestTicketsRef.current;
-        if (incomingTickets.length > 0 || !fromDrive) {
-          const merged = mergeTicketsList(
-            latestTicketsRef.current,
-            incomingTickets,
-            nextEvaluations,
-            cfg.syncMode || 'use_data'
-          );
-          nextTickets = merged.nextTickets;
-        } else {
-          // Ensure sampled flags align with loaded evaluations
-          const evalMap = new Map<string, string>();
-          nextEvaluations.forEach((e) => {
-            const num = String(e.nomorTiket || '').trim();
-            if (num) evalMap.set(num, e.id);
-          });
-          nextTickets = latestTicketsRef.current.map((t) => {
-            const evalId = evalMap.get(String(t.nomorTiket || '').trim());
-            return evalId ? { ...t, sampled: true, samplingId: t.samplingId || evalId } : t;
-          });
-        }
-
-        latestTicketsRef.current = nextTickets;
-        setTickets(nextTickets);
-        safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(nextTickets));
-
-        const appliedRev = remoteRev || Date.now();
-        safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(appliedRev));
-        if (fromDrive) {
-          markPendingDriveSync(false);
-        }
-
-        const updatedConfig: GoogleSheetConfig = {
-          ...cfg,
-          status: 'success',
-          totalSyncedRows: nextTickets.length,
-          totalEvaluations: nextEvaluations.length,
-          totalCalibrations: nextCalibrations.length,
-          syncRevision: appliedRev,
-        };
-        latestSheetConfigRef.current = updatedConfig;
-        setSheetConfig(updatedConfig);
-        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedConfig));
-
-        // Update local backend runtime DB (best-effort) without writing raw data to Firebase
-        try {
-          await callServerApi('/sync-state', 'POST', {
-            state: {
-              tickets: nextTickets,
-              evaluations: nextEvaluations,
-              calibrations: nextCalibrations,
-              sheetConfig: updatedConfig,
-            },
-          });
-        } catch {
-          // ignore for static deployments
-        }
-
-        return {
-          success: true,
-          message: `Berhasil memuat ${nextTickets.length} tiket, ${nextEvaluations.length} hasil sampling, dan ${nextCalibrations.length} kalibrasi dari ${sourceLabel || 'sinkronisasi cloud'}.`,
-          count: nextTickets.length,
-        };
-      } catch (err: any) {
-        return {
-          success: false,
-          message: err?.message || 'Gagal memuat data sinkronisasi lintas perangkat.',
-        };
-      } finally {
-        isHydratingRef.current = false;
-        setIsHydratingRemoteSync(false);
       }
-    },
-    [callServerApi, fetchRemoteSheetData, markPendingDriveSync]
-  );
 
-  // Firestore Lightweight Pointer Listener (NO raw tickets, evaluations, or calibrations stored in Firebase)
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      doc(db, 'config', 'sheetConfig'),
-      (docSnap) => {
-        if (!docSnap.exists()) return;
-        const cfg = docSnap.data() as GoogleSheetConfig;
-        if (!cfg || typeof cfg !== 'object') return;
+      // 2. Fetch evaluations from Firebase Firestore
+      const evalSnap = await getDocs(collection(db, 'evaluations'));
+      const evalList: SamplingEvaluation[] = [];
+      evalSnap.forEach((d) => evalList.push(d.data() as SamplingEvaluation));
+      evalList.sort((a, b) => (b.tanggalSampling || '').localeCompare(a.tanggalSampling || ''));
+      setEvaluations(evalList);
+      latestEvaluationsRef.current = evalList;
+      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evalList));
 
-        const remoteRev = Number(cfg.syncRevision || 0);
-        const lastAppliedRev = Number(safeStorage.getItem(STORAGE_KEYS.SYNC_REV) || '0');
-        const currentRev = Number(latestSheetConfigRef.current?.syncRevision || 0);
-
-        // Skip stale pointer snapshots
-        if (remoteRev > 0 && currentRev > 0 && remoteRev < currentRev) {
-          return;
-        }
-
-        const nextCfg: GoogleSheetConfig = {
-          ...latestSheetConfigRef.current,
-          ...cfg,
-        };
-        latestSheetConfigRef.current = nextCfg;
-        setSheetConfig(nextCfg);
-        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextCfg));
-
-        if (cfg.status === 'cleared' && remoteRev > lastAppliedRev) {
-          const evalTicketSet = new Set(
-            latestEvaluationsRef.current.map((e) => String(e.nomorTiket || '').trim()).filter(Boolean)
-          );
-          const remaining =
-            cfg.totalSyncedRows && cfg.totalSyncedRows > 0
-              ? latestTicketsRef.current.filter(
-                  (t) => Boolean(t.sampled) || evalTicketSet.has(String(t.nomorTiket || '').trim())
-                )
-              : [];
-          latestTicketsRef.current = remaining;
-          setTickets(remaining);
-          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(remaining));
-          safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(remoteRev));
-          callServerApi('/sync-state', 'POST', {
-            state: { tickets: remaining, sheetConfig: nextCfg },
-          });
-          return;
-        }
-
-        if (cfg.status === 'success') {
-          const hasRemoteSource =
-            Boolean(cfg.driveFileId && cfg.driveFileId.trim()) ||
-            Boolean(cfg.url && cfg.url.trim().startsWith('https://'));
-          const missingEvals = Boolean(cfg.totalEvaluations && cfg.totalEvaluations > 0 && latestEvaluationsRef.current.length === 0);
-          const missingCals = Boolean(cfg.totalCalibrations && cfg.totalCalibrations > 0 && latestCalibrationsRef.current.length === 0);
-          const isAllEmpty =
-            latestTicketsRef.current.length === 0 &&
-            latestEvaluationsRef.current.length === 0 &&
-            latestCalibrationsRef.current.length === 0;
-          const needsHydration =
-            hasRemoteSource &&
-            (remoteRev > lastAppliedRev || isAllEmpty || missingEvals || missingCals);
-
-          if (needsHydration) {
-            hydrateFromRemoteConfig(cfg);
-          }
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'config/sheetConfig');
+      // 3. Fetch calibrations from Firebase Firestore
+      const calSnap = await getDocs(collection(db, 'calibrations'));
+      const calList: CalibrationRecord[] = [];
+      calSnap.forEach((d) => calList.push(d.data() as CalibrationRecord));
+      if (calList.length > 0) {
+        calList.sort((a, b) => (b.tanggalKalibrasi || '').localeCompare(a.tanggalKalibrasi || ''));
+        setCalibrations(calList);
+        latestCalibrationsRef.current = calList;
+        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calList));
       }
-    );
 
-    return () => unsubscribe();
-  }, [callServerApi, hydrateFromRemoteConfig]);
+      // 4. Fetch sheet config from Firebase Firestore
+      const cfgDoc = await getDoc(doc(db, 'config', 'sheetConfig'));
+      if (cfgDoc.exists()) {
+        const cfg = cfgDoc.data() as GoogleSheetConfig;
+        setSheetConfig(cfg);
+        latestSheetConfigRef.current = cfg;
+        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
+      }
+
+      return {
+        success: true,
+        message: `Sinkronisasi Firebase berhasil. Data terbaru (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi) telah diperbarui di aplikasi.`,
+        count: latestTicketsRef.current.length,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.message || 'Gagal menyinkronkan data dari server Firebase.',
+      };
+    } finally {
+      setIsFirebaseSyncing(false);
+    }
+  }, []);
+
+  const syncFromRemoteConfig = syncFirebaseCloudData;
 
   // Multi-IP, Multi-Browser, Multi-Tab Real-time Server Sync (SSE + Initial Fetch + Periodic Fallback)
   useEffect(() => {
@@ -2194,31 +1989,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      markPendingDriveSync(true);
 
       await callServerApi('/sync-state', 'POST', { state: { sheetConfig: newConfig } });
-      // Publish ONLY lightweight sync pointer to Firestore (ZERO data records)
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+      await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+        tickets: merged.nextTickets,
+        cleared: false,
+        updatedAt: now,
+      });
+      await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      let driveAutoNotice = '';
-      if (getDriveAccessToken() && saveCurrentSyncToGoogleDriveRef.current) {
-        try {
-          onProgress?.(98, 'Menyinkronkan otomatis ke Google Drive (alexandernorpa@gmail.com)...');
-          const dRes = await saveCurrentSyncToGoogleDriveRef.current();
-          if (dRes.success) {
-            driveAutoNotice = ' Data langsung otomatis tersambung ke Google Drive dan dapat diakses dari IP lain/jaringan publik.';
-          }
-        } catch (dErr) {
-          console.warn('[syncGoogleSheet] Auto-sync to Drive notice:', dErr);
-        }
-      }
-
-      onProgress?.(100, `Sinkronisasi selesai! ${merged.addedCount} data siap di aplikasi dan terbaca lintas perangkat.`);
+      onProgress?.(100, `Sinkronisasi selesai! ${merged.addedCount} data tersimpan di server Firebase dan siap diakses lintas perangkat.`);
       return {
         success: true,
         message: mode === 'use_data'
-          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket terbaca di aplikasi (${merged.addedCount} pembaruan).${driveAutoNotice || ' Klik "Simpan ke Google Drive" untuk mencadangkan data ke cloud lintas perangkat.'}`
-          : `Penambahan data berhasil. ${merged.addedCount} tiket baru terbaca di aplikasi (total ${merged.totalCount} tiket).${driveAutoNotice || ' Klik "Simpan ke Google Drive" untuk memperbarui cadangan cloud.'}`,
+          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket tersimpan di server Firebase (${merged.addedCount} pembaruan) dan langsung dapat diakses oleh perangkat serta IP lain.`
+          : `Penambahan data berhasil. ${merged.addedCount} tiket baru tersimpan di server Firebase (total ${merged.totalCount} tiket) dan siap diakses lintas perangkat.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2295,29 +2080,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      markPendingDriveSync(true);
 
       await callServerApi('/sync-state', 'POST', { state: { sheetConfig: newConfig } });
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+      await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+        tickets: merged.nextTickets,
+        cleared: false,
+        updatedAt: now,
+      });
+      await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      let driveAutoNotice = '';
-      if (getDriveAccessToken() && saveCurrentSyncToGoogleDriveRef.current) {
-        try {
-          onProgress?.(98, 'Menyinkronkan otomatis ke Google Drive (alexandernorpa@gmail.com)...');
-          const dRes = await saveCurrentSyncToGoogleDriveRef.current();
-          if (dRes.success) {
-            driveAutoNotice = ' Data otomatis tersambung ke Google Drive dan siap diakses dari IP lain/jaringan publik.';
-          }
-        } catch (dErr) {
-          console.warn('[importExcelFile] Auto-sync to Drive notice:', dErr);
-        }
-      }
-
-      onProgress?.(100, `Impor selesai! ${merged.totalCount} data siap di aplikasi.`);
+      onProgress?.(100, `Impor selesai! ${merged.totalCount} data tersimpan di server Firebase.`);
 
       return {
         success: true,
-        message: `Impor Excel berhasil (${merged.addedCount} data baru).${driveAutoNotice || ' Klik "Simpan ke Google Drive" agar dapat diakses dari IP/perangkat lain.'}`,
+        message: `Impor Excel berhasil (${merged.addedCount} data baru) dan otomatis tersimpan ke server Firebase agar dapat diakses dari IP/perangkat lain.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2388,23 +2164,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(newConfig);
     setFilters((prev) => ({ ...prev, periode: 'all' }));
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-    markPendingDriveSync(true);
 
     await callServerApi('/sync-state', 'POST', { state: { sheetConfig: newConfig } });
-    safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+    await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+      tickets: merged.nextTickets,
+      cleared: false,
+      updatedAt: newConfig.lastSyncedAt,
+    });
+    await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-    onProgress?.(100, `Dataset sampel berhasil dimuat di aplikasi (${merged.totalCount} tiket aktif).`);
+    onProgress?.(100, `Dataset sampel berhasil dimuat dan disimpan ke server Firebase (${merged.totalCount} tiket aktif).`);
 
     return {
       success: true,
-      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif di aplikasi). Simpan ke Google Drive bila ingin menyebarkan data ke perangkat lain.`,
+      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) ke server Firebase untuk akses lintas perangkat.`,
       count: merged.totalCount,
     };
   };
 
   const clearSyncedData = async (
-    scope: 'unsampled_only' | 'all_synced' = 'all_synced',
-    alsoDeleteDriveFile = false
+    scope: 'unsampled_only' | 'all_synced' = 'all_synced'
   ): Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }> => {
     const previousCount = tickets.length;
     let nextTickets: Ticket[] = [];
@@ -2419,20 +2198,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     const deletedCount = Math.max(0, previousCount - nextTickets.length);
-    let driveDeleteNotice = '';
-
-    if (alsoDeleteDriveFile && sheetConfig.driveFileId) {
-      const token = getDriveAccessToken();
-      if (token) {
-        try {
-          await deleteSyncedFileFromDrive(token, sheetConfig.driveFileId);
-          driveDeleteNotice = ' File backup di Google Drive juga telah dihapus.';
-        } catch (driveErr: any) {
-          driveDeleteNotice = ` (Catatan Google Drive: ${driveErr?.message || 'gagal menghapus file di Drive'})`;
-        }
-      }
-    }
-
     const syncRevision = Date.now();
     safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
 
@@ -2447,14 +2212,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         status: 'cleared',
         syncRevision,
         syncedBy: currentUser?.name || currentUser?.username || 'QA',
-        ...(!alsoDeleteDriveFile && sheetConfig.driveFileId
-          ? {
-              driveFileId: sheetConfig.driveFileId,
-              driveFileName: sheetConfig.driveFileName,
-              driveWebViewLink: sheetConfig.driveWebViewLink,
-              driveSyncedAt: sheetConfig.driveSyncedAt,
-            }
-          : {}),
       };
     } else {
       const dates = nextTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
@@ -2471,14 +2228,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         status: 'cleared',
         syncRevision,
         syncedBy: currentUser?.name || currentUser?.username || 'QA',
-        ...(alsoDeleteDriveFile
-          ? {
-              driveFileId: undefined,
-              driveFileName: undefined,
-              driveWebViewLink: undefined,
-              driveSyncedAt: undefined,
-            }
-          : {}),
       };
     }
 
@@ -2488,11 +2237,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestSheetConfigRef.current = nextConfig;
     setSheetConfig(nextConfig);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextConfig));
-    markPendingDriveSync(
-      nextTickets.length > 0 ||
-        latestEvaluationsRef.current.length > 0 ||
-        latestCalibrationsRef.current.length > 0
-    );
 
     let serverMessage: string | undefined;
     try {
@@ -2510,296 +2254,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.warn('Server clear-synced notice (offline/Netlify mode):', srvErr);
     }
 
-    // Publish lightweight cleared pointer to Firestore so other devices also clear unsampled tickets
-    safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
+    // Sinkronkan pembaruan penghapusan ke server Firebase Firestore
+    await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+      tickets: nextTickets,
+      cleared: nextTickets.length === 0,
+      updatedAt: formatJakartaTime(new Date()),
+    });
+    await safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
 
     const baseMessage =
       serverMessage ||
       (nextTickets.length === 0
-        ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi dan mereset status sinkron.`
+        ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi dan mereset status sinkron di server Firebase.`
         : `Berhasil menghapus ${deletedCount} tiket yang belum disampling (${nextTickets.length} tiket yang sudah disampling tetap dipertahankan).`);
 
     return {
       success: true,
       deletedCount,
       remainingCount: nextTickets.length,
-      message: `${baseMessage}${driveDeleteNotice}`,
+      message: baseMessage,
     };
-  };
-
-  const saveCurrentSyncToGoogleDrive = async (): Promise<{
-    success: boolean;
-    message: string;
-    fileId?: string;
-    webViewLink?: string;
-  }> => {
-    const token = getDriveAccessToken();
-    if (!token) {
-      return {
-        success: false,
-        message: 'Silakan masuk terlebih dahulu menggunakan tombol "Sign in with Google" untuk menyimpan ke Google Drive.',
-      };
-    }
-
-    const currentTickets = latestTicketsRef.current;
-    const currentEvaluations = latestEvaluationsRef.current;
-    const currentCalibrations = latestCalibrationsRef.current;
-
-    if (
-      currentTickets.length === 0 &&
-      currentEvaluations.length === 0 &&
-      currentCalibrations.length === 0 &&
-      !sheetConfig.driveFileId
-    ) {
-      return {
-        success: false,
-        message: 'Belum ada data tiket, hasil sampling, atau kalibrasi untuk disimpan ke Google Drive.',
-      };
-    }
-
-    try {
-      const now = formatJakartaTime(new Date());
-      const result = await saveSyncedDataToDrive(
-        token,
-        {
-          version: 2,
-          updatedAt: now,
-          sourceUrl: sheetConfig.url || 'Penyimpanan Cloud SENADA',
-          syncedBy: currentUser?.name || currentUser?.username || 'User SENADA',
-          tickets: currentTickets,
-          evaluations: currentEvaluations,
-          calibrations: currentCalibrations,
-        },
-        sheetConfig.driveFileId
-      );
-
-      const syncRevision = Date.now();
-      safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      markPendingDriveSync(false);
-
-      const dates = currentTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
-      const minDate = dates[0] || '';
-      const maxDate = dates[dates.length - 1] || '';
-      const computedDateRange =
-        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : sheetConfig.dateRange;
-
-      const updatedConfig: GoogleSheetConfig = {
-        ...sheetConfig,
-        url: sheetConfig.url || `Google Drive: ${result.fileName}`,
-        lastSyncedAt: sheetConfig.lastSyncedAt || now,
-        totalSyncedRows: currentTickets.length,
-        totalEvaluations: currentEvaluations.length,
-        totalCalibrations: currentCalibrations.length,
-        status: 'success',
-        dateRange: computedDateRange,
-        syncMode: sheetConfig.syncMode || 'use_data',
-        syncRevision,
-        syncedBy: currentUser?.name || currentUser?.username || 'User SENADA',
-        driveFileId: result.fileId,
-        driveFileName: result.fileName,
-        driveWebViewLink: result.webViewLink,
-        driveSyncedAt: now,
-      };
-
-      latestSheetConfigRef.current = updatedConfig;
-      setSheetConfig(updatedConfig);
-      safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedConfig));
-
-      await callServerApi('/sync-state', 'POST', {
-        state: {
-          tickets: currentTickets,
-          evaluations: currentEvaluations,
-          calibrations: currentCalibrations,
-          sheetConfig: updatedConfig,
-        },
-      });
-      // Save ONLY the Drive file pointer to Firestore (NO data records in Firebase)
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedConfig);
-
-      return {
-        success: true,
-        fileId: result.fileId,
-        webViewLink: result.webViewLink,
-        message: `Berhasil menyimpan ${currentTickets.length} tiket, ${currentEvaluations.length} hasil sampling, dan ${currentCalibrations.length} kalibrasi ke Google Drive (${result.fileName}).`,
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        message: err?.message || 'Gagal menyimpan data ke Google Drive.',
-      };
-    }
-  };
-  saveCurrentSyncToGoogleDriveRef.current = saveCurrentSyncToGoogleDrive;
-
-  const loadSyncedFromGoogleDrive = async (
-    customFileId?: string
-  ): Promise<{ success: boolean; message: string; count?: number }> => {
-    let rawId = (customFileId || sheetConfig.driveFileId || '').trim();
-    const urlIdMatch =
-      rawId.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
-      rawId.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-    if (urlIdMatch) {
-      rawId = urlIdMatch[1];
-    }
-
-    if (!rawId) {
-      return {
-        success: false,
-        message: 'Belum ada ID file Google Drive yang tertaut.',
-      };
-    }
-
-    try {
-      const driveData = await downloadSyncedDataFromDrive(rawId, getDriveAccessToken());
-      const incomingTickets = Array.isArray(driveData.tickets) ? driveData.tickets : [];
-      const nextEvaluations = Array.isArray(driveData.evaluations)
-        ? driveData.evaluations
-        : latestEvaluationsRef.current;
-      const nextCalibrations = Array.isArray(driveData.calibrations)
-        ? driveData.calibrations
-        : latestCalibrationsRef.current;
-
-      if (
-        incomingTickets.length === 0 &&
-        driveData.evaluations === undefined &&
-        driveData.calibrations === undefined
-      ) {
-        return {
-          success: false,
-          message: 'File Google Drive kosong atau tidak berisi data SENADA yang valid.',
-        };
-      }
-
-      if (Array.isArray(driveData.evaluations)) {
-        latestEvaluationsRef.current = nextEvaluations;
-        setEvaluations(nextEvaluations);
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvaluations));
-      }
-
-      if (Array.isArray(driveData.calibrations)) {
-        latestCalibrationsRef.current = nextCalibrations;
-        setCalibrations(nextCalibrations);
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(nextCalibrations));
-      }
-
-      const merged = mergeTicketsList(latestTicketsRef.current, incomingTickets, nextEvaluations, 'use_data');
-      latestTicketsRef.current = merged.nextTickets;
-      setTickets(merged.nextTickets);
-      safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
-
-      const syncRevision = Date.now();
-      safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      markPendingDriveSync(false);
-
-      const dates = merged.nextTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
-      const minDate = dates[0] || '';
-      const maxDate = dates[dates.length - 1] || '';
-      const computedDateRange =
-        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : 'Semua Periode';
-
-      const now = formatJakartaTime(new Date());
-      const updatedConfig: GoogleSheetConfig = {
-        ...sheetConfig,
-        url: driveData.sourceUrl || sheetConfig.url || `Google Drive ID: ${rawId}`,
-        lastSyncedAt: driveData.updatedAt || now,
-        totalSyncedRows: merged.totalCount,
-        totalEvaluations: nextEvaluations.length,
-        totalCalibrations: nextCalibrations.length,
-        status: 'success',
-        dateRange: computedDateRange,
-        syncMode: 'use_data',
-        syncRevision,
-        driveFileId: rawId,
-        driveFileName: sheetConfig.driveFileName || 'senada_cloud_data.json',
-        driveSyncedAt: driveData.updatedAt || now,
-      };
-
-      latestSheetConfigRef.current = updatedConfig;
-      setSheetConfig(updatedConfig);
-      safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedConfig));
-
-      await callServerApi('/sync-state', 'POST', {
-        state: {
-          tickets: merged.nextTickets,
-          evaluations: nextEvaluations,
-          calibrations: nextCalibrations,
-          sheetConfig: updatedConfig,
-        },
-      });
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedConfig);
-
-      return {
-        success: true,
-        count: merged.totalCount,
-        message: `Berhasil memuat ${merged.totalCount} tiket, ${nextEvaluations.length} hasil sampling, dan ${nextCalibrations.length} kalibrasi dari Google Drive.`,
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        message: err?.message || 'Gagal memuat data dari Google Drive.',
-      };
-    }
-  };
-
-  const syncFromRemoteConfig = async (): Promise<{
-    success: boolean;
-    message: string;
-    count?: number;
-  }> => {
-    try {
-      const snap = await getDoc(doc(db, 'config', 'sheetConfig'));
-      const remoteCfg = snap.exists() ? (snap.data() as GoogleSheetConfig) : sheetConfig;
-      return await hydrateFromRemoteConfig(remoteCfg, true);
-    } catch {
-      return await hydrateFromRemoteConfig(sheetConfig, true);
-    }
-  };
-
-  const deleteDriveSyncBackup = async (): Promise<{ success: boolean; message: string }> => {
-    const token = getDriveAccessToken();
-    if (!token) {
-      return {
-        success: false,
-        message: 'Silakan masuk dengan Google terlebih dahulu untuk menghapus file di Google Drive.',
-      };
-    }
-    if (!sheetConfig.driveFileId) {
-      return {
-        success: false,
-        message: 'Tidak ada file Google Drive yang sedang tertaut.',
-      };
-    }
-
-    try {
-      await deleteSyncedFileFromDrive(token, sheetConfig.driveFileId);
-      const syncRevision = Date.now();
-      safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-
-      const updatedConfig: GoogleSheetConfig = {
-        ...sheetConfig,
-        driveFileId: undefined,
-        driveFileName: undefined,
-        driveWebViewLink: undefined,
-        driveSyncedAt: undefined,
-        syncRevision,
-      };
-      latestSheetConfigRef.current = updatedConfig;
-      setSheetConfig(updatedConfig);
-      safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedConfig));
-
-      await callServerApi('/sync-state', 'POST', { state: { sheetConfig: updatedConfig } });
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedConfig);
-
-      return {
-        success: true,
-        message: 'File backup sinkronisasi di Google Drive telah dihapus.',
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        message: err?.message || 'Gagal menghapus file di Google Drive.',
-      };
-    }
   };
 
   const importCSVText = async (
@@ -2819,9 +2293,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       latestTicketsRef.current = merged.nextTickets;
       setTickets(merged.nextTickets);
       safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
-      markPendingDriveSync(true);
 
-      // 2. Sync to Backend Server (app runtime state, tanpa menulis ke Firebase Firestore)
+      // 2. Sync to Firebase Firestore & Backend Server
+      await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+        tickets: merged.nextTickets,
+        cleared: false,
+        updatedAt: formatJakartaTime(new Date()),
+      });
       try {
         const syncRes = await callServerApi('/sync-tickets', 'POST', {
           tickets: parsed.data,
@@ -2980,7 +2458,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestEvaluationsRef.current = nextEvaluations;
     setTickets(nextTickets);
     setEvaluations(nextEvaluations);
-    markPendingDriveSync(true);
 
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
@@ -2992,7 +2469,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(updatedCfg);
 
     callServerApi('/evaluation', 'POST', { evaluation: newEvaluation });
-    triggerAutoDriveSync();
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(newEvaluation.id)), newEvaluation);
+    safeSetDoc(doc(db, 'tickets_data', 'current'), {
+      tickets: nextTickets,
+      cleared: false,
+      updatedAt: nowStr,
+    });
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
 
     return newEvaluation;
   };
@@ -3024,11 +2507,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       latestTicketsRef.current = remainingTickets;
       setEvaluations(remainingEvaluations);
       setTickets(remainingTickets);
-      markPendingDriveSync(
-        remainingTickets.length > 0 ||
-          remainingEvaluations.length > 0 ||
-          latestCalibrationsRef.current.length > 0
-      );
 
       const updatedCfg: GoogleSheetConfig = {
         ...latestSheetConfigRef.current,
@@ -3049,7 +2527,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         console.warn('Server delete evaluations error:', srvErr);
       }
 
-      triggerAutoDriveSync();
+      // Sync deletion to Firebase Firestore
+      try {
+        for (const ev of toDelete) {
+          await deleteDoc(doc(db, 'evaluations', toSafeDocId(ev.id)));
+        }
+        await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+          tickets: remainingTickets,
+          cleared: remainingTickets.length === 0,
+          updatedAt: formatJakartaTime(new Date()),
+        });
+        await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
+      } catch (fsErr) {
+        console.warn('Firestore delete evaluations error:', fsErr);
+      }
 
       return {
         success: true,
@@ -3925,7 +3416,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         syncedBy: currentUser?.name || currentUser?.username || 'QA',
       };
 
-      // 1. Update local React state & localStorage immediately (data evaluasi & tiket disimpan di Google Drive, bukan Firestore)
+      // 1. Update local React state & localStorage immediately
       latestEvaluationsRef.current = updatedEvals;
       setEvaluations(updatedEvals);
       safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(updatedEvals));
@@ -3938,7 +3429,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      markPendingDriveSync(true);
 
       if (newUsersToSave.length > 0) {
         setUsers(allUpdatedUsers);
@@ -3959,9 +3449,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         console.warn('Server sync error during import evaluations:', srvErr);
       }
 
-      onProgress?.(95, 'Memperbarui daftar pengguna & penunjuk sinkronisasi...');
+      onProgress?.(95, 'Menyimpan data ke server Firebase Firestore...');
 
-      // 3. Persist ONLY new users and lightweight pointer to Firestore (NO tickets/evaluations/calibrations)
+      // 3. Persist evaluations, tickets, new users, and config to Firestore
       try {
         if (!firestoreQuotaExceededGlobal && newUsersToSave.length > 0) {
           const userBatchItems = newUsersToSave.map((u) => ({
@@ -3971,16 +3461,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }));
           await batchSetDocs(userBatchItems);
         }
-        safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+        if (!firestoreQuotaExceededGlobal && newEvaluations.length > 0) {
+          const evalBatchItems = newEvaluations.map((ev) => ({
+            path: 'evaluations',
+            id: ev.id,
+            data: ev,
+          }));
+          await batchSetDocs(evalBatchItems);
+        }
+        await safeSetDoc(doc(db, 'tickets_data', 'current'), {
+          tickets: allUpdatedTickets,
+          cleared: false,
+          updatedAt: now,
+        });
+        await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
       } catch (fsErr) {
-        console.warn('Firestore user sync deferred during Excel import:', fsErr);
+        console.warn('Firestore sync deferred during Excel import:', fsErr);
       }
 
       onProgress?.(100, `Berhasil mengimpor ${newEvaluations.length} data.`);
 
       return {
         success: true,
-        message: `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel. Klik "Simpan ke Google Drive" agar tersimpan di cloud lintas perangkat.`,
+        message: `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel ke server Firebase.`,
         count: newEvaluations.length,
       };
     } catch (err: any) {
@@ -4010,13 +3513,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ],
           };
           callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
+          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
           return updatedItem;
         }
         return item;
       })
     );
-    markPendingDriveSync(true);
-    triggerAutoDriveSync();
   };
 
   // Petugas Action: Submit Rebuttal
@@ -4041,13 +3543,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ],
           };
           callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
+          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
           return updatedItem;
         }
         return item;
       })
     );
-    markPendingDriveSync(true);
-    triggerAutoDriveSync();
   };
 
   // QA Action: Final Decision
@@ -4074,13 +3575,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ],
           };
           callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
+          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
           return updatedItem;
         }
         return item;
       })
     );
-    markPendingDriveSync(true);
-    triggerAutoDriveSync();
   };
 
   // CALIBRATION MODULE HANDLERS (Admin & Pusat)
@@ -4167,7 +3667,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestCalibrationsRef.current = nextCals;
     setEvaluations(nextEvals);
     setCalibrations(nextCals);
-    markPendingDriveSync(true);
 
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
@@ -4179,7 +3678,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(updatedCfg);
 
     callServerApi('/calibration', 'POST', { calibration: newCalibration });
-    triggerAutoDriveSync();
+    safeSetDoc(doc(db, 'calibrations', toSafeDocId(newCalibration.id)), newCalibration);
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedEval.id)), updatedEval);
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
 
     return newCalibration;
   };
@@ -4339,13 +3840,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setCalibrations([]);
     setUsers([]);
     setSheetConfig(clearedConfig);
-    markPendingDriveSync(false);
     safeStorage.removeItem(STORAGE_KEYS.TICKETS);
     safeStorage.removeItem(STORAGE_KEYS.EVALUATIONS);
     safeStorage.removeItem(STORAGE_KEYS.CALIBRATIONS);
     safeStorage.removeItem(STORAGE_KEYS.USERS_LIST);
     safeStorage.removeItem(STORAGE_KEYS.SHEET);
     safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
+    safeSetDoc(doc(db, 'tickets_data', 'current'), {
+      tickets: [],
+      cleared: true,
+      updatedAt: formatJakartaTime(new Date()),
+    });
     safeSetDoc(doc(db, 'config', 'sheetConfig'), clearedConfig);
     callServerApi('/sync-state', 'POST', {
       state: { tickets: [], evaluations: [], calibrations: [], sheetConfig: clearedConfig },
@@ -4387,15 +3892,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         importCSVText,
         importEvaluationsFromExcel,
         clearSyncedData,
-        saveCurrentSyncToGoogleDrive,
-        loadSyncedFromGoogleDrive,
+        syncFirebaseCloudData,
         syncFromRemoteConfig,
-        deleteDriveSyncBackup,
-        driveUser,
-        driveTokenActive,
-        hasPendingDriveSync,
-        connectGoogleDrive,
-        disconnectGoogleDrive,
+        isFirebaseSyncing,
         bulkUsersCreate,
         handleBulkCreate,
         clearAllData,
