@@ -560,6 +560,9 @@ export const GoogleSheetSyncView: React.FC = () => {
                 Melakukan penambahan data sampling baru. Data yang sebelumnya telah tersimpan di server tidak akan ditambahkan ulang agar tidak terjadi duplikasi data berdasarkan <strong>Nomor Tiket</strong> dan <strong>Tanggal Tiket</strong>.
               </div>
             </div>
+            <p className="text-[11px] text-slate-600 pt-1">
+              <strong>Alur Firebase:</strong> Data yang baru disinkronkan hanya terbaca di aplikasi (belum disimpan ke database Firebase) dan baru akan tercatat ke database Firebase setelah dilakukan penilaian sampling oleh QA.
+            </p>
           </div>
         </form>
 

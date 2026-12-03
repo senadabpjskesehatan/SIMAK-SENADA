@@ -696,51 +696,60 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(tickets));
   }, [tickets]);
 
-  // 5. Tickets synced with Firestore across all devices / IPs / Netlify deployments
+  // 5. Merge only sampled tickets from Firestore (unsampled synced tickets stay in-app only)
   useEffect(() => {
     const unsubscribe = onSnapshot(
-      doc(db, 'system_data', 'tickets_bundle'),
-      async (docSnap) => {
+      collection(db, 'tickets'),
+      (snapshot) => {
         try {
-          if (!docSnap.exists()) return;
-          const data = docSnap.data();
-          if (data?.mode === 'clear_synced' && data?.totalCount === 0) {
-            setTickets([]);
-            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify([]));
-          } else if (Array.isArray(data?.tickets) && data.tickets.length > 0) {
-            const cleaned = data.tickets.map((t: Ticket) => ({
-              ...t,
-              kategori: cleanCategory(t.kategori),
-            }));
-            setTickets(cleaned);
-            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(cleaned));
-          } else if (data?.chunkCount && data.chunkCount > 1) {
-            const promises = [];
-            for (let i = 0; i < data.chunkCount; i++) {
-              promises.push(getDoc(doc(db, 'system_data', `tickets_bundle_part_${i}`)));
+          const sampledFromFs: Ticket[] = [];
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data() as Ticket;
+            if (data && (Boolean(data.sampled) || Boolean(data.samplingId))) {
+              sampledFromFs.push({
+                ...data,
+                kategori: cleanCategory(data.kategori),
+                sampled: true,
+              });
             }
-            const snaps = await Promise.all(promises);
-            let combined: Ticket[] = [];
-            for (const snap of snaps) {
-              if (snap.exists() && Array.isArray(snap.data()?.tickets)) {
-                combined = combined.concat(snap.data().tickets);
-              }
-            }
-            if (combined.length > 0) {
-              const cleaned = combined.map((t: Ticket) => ({
-                ...t,
-                kategori: cleanCategory(t.kategori),
-              }));
-              setTickets(cleaned);
-              safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(cleaned));
-            }
+          });
+          if (sampledFromFs.length > 0) {
+            const fsMap = new Map<string, Ticket>();
+            sampledFromFs.forEach((t) => {
+              const key = String(t.nomorTiket || '').trim().toLowerCase();
+              if (key) fsMap.set(key, t);
+            });
+            setTickets((prev) => {
+              const seen = new Set<string>();
+              const merged = prev.map((t) => {
+                const key = String(t.nomorTiket || '').trim().toLowerCase();
+                if (key) seen.add(key);
+                const match = key ? fsMap.get(key) : undefined;
+                if (match) {
+                  return {
+                    ...t,
+                    sampled: true,
+                    samplingId: t.samplingId || match.samplingId,
+                  };
+                }
+                return t;
+              });
+              sampledFromFs.forEach((fsTicket) => {
+                const key = String(fsTicket.nomorTiket || '').trim().toLowerCase();
+                if (key && !seen.has(key)) {
+                  merged.push(fsTicket);
+                }
+              });
+              safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged));
+              return merged;
+            });
           }
         } catch (err: any) {
-          console.warn('Firestore tickets_bundle sync notice:', err?.message);
+          console.warn('Firestore sampled tickets sync notice:', err?.message);
         }
       },
       (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'system_data/tickets_bundle');
+        handleFirestoreError(error, 'onSnapshot', 'tickets');
       }
     );
     return () => unsubscribe();
@@ -890,23 +899,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
   }, [sheetConfig]);
 
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      doc(db, 'config', 'sheetConfig'),
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const cfg = docSnap.data() as GoogleSheetConfig;
-          setSheetConfig(cfg);
-          safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'config/sheetConfig');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
   // 9. Filters
   const [filters, setFilters] = useState<FilterState>({
     periode: 'all',
@@ -1014,47 +1006,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
   }, [sheetConfig]);
 
-  // Persist tickets bundle to Firestore for seamless Netlify, multi-device, and cross-IP access
-  const saveTicketsToFirestore = useCallback(async (nextTickets: Ticket[], syncMode: string = 'use_data') => {
-    if (firestoreQuotaExceededGlobal || !nextTickets || nextTickets.length === 0) return;
+  // Persist ONLY sampled tickets to Firestore (unsampled synced tickets stay in-app only)
+  const saveSampledTicketsToFirestore = useCallback(async (sampledTickets: Ticket[]) => {
+    if (firestoreQuotaExceededGlobal || !sampledTickets || sampledTickets.length === 0) return;
+    const onlySampled = sampledTickets.filter((t) => Boolean(t.sampled) || Boolean(t.samplingId));
+    if (onlySampled.length === 0) return;
     try {
-      const CHUNK_SIZE = 400;
-      if (nextTickets.length <= CHUNK_SIZE) {
-        await safeSetDoc(doc(db, 'system_data', 'tickets_bundle'), {
-          tickets: cleanFirestoreData(nextTickets),
-          totalCount: nextTickets.length,
-          updatedAt: formatJakartaTime(new Date()),
-          mode: syncMode,
-        });
-      } else {
-        const chunks: Ticket[][] = [];
-        for (let i = 0; i < nextTickets.length; i += CHUNK_SIZE) {
-          chunks.push(nextTickets.slice(i, i + CHUNK_SIZE));
-        }
-        await safeSetDoc(doc(db, 'system_data', 'tickets_bundle'), {
-          chunkCount: chunks.length,
-          totalCount: nextTickets.length,
-          updatedAt: formatJakartaTime(new Date()),
-          mode: syncMode,
-        });
-        for (let i = 0; i < chunks.length; i++) {
-          await safeSetDoc(doc(db, 'system_data', `tickets_bundle_part_${i}`), {
-            tickets: cleanFirestoreData(chunks[i]),
-            partIndex: i,
-            partCount: chunks.length,
-          });
-        }
-      }
-
-      // Also batch-set individual tickets for direct document queries
-      const sampleItems = nextTickets.slice(0, 100).map((t) => ({
+      const items = onlySampled.map((t) => ({
         path: 'tickets',
         id: toSafeDocId(t.nomorTiket),
-        data: t,
+        data: { ...t, sampled: true },
       }));
-      await batchSetDocs(sampleItems);
+      await batchSetDocs(items);
     } catch (err) {
-      console.warn('Error saving tickets bundle to Firestore:', err);
+      console.warn('Error saving sampled tickets to Firestore:', err);
     }
   }, []);
 
@@ -1967,18 +1932,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         );
       }
 
-      onProgress?.(80, `Memproses ${parsed.data.length} tiket & memperbarui database...`);
+      onProgress?.(80, `Memproses ${parsed.data.length} tiket & memuat ke aplikasi...`);
 
-      // 1. Authoritative Merge & Local State Update
+      // 1. Authoritative Merge & Local State Update (belum disimpan ke Firebase sebelum disampling)
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, mode);
       setTickets(merged.nextTickets);
       safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
 
-      // 2. Persist to Firestore across all devices and Netlify
-      onProgress?.(88, 'Menyimpan data ke Cloud Database Firestore...');
-      await saveTicketsToFirestore(merged.nextTickets, mode);
-
-      // 3. Sync to Backend Server (if running in full-stack mode)
+      // 2. Sync to Backend Server (app runtime state, tanpa menulis ke Firebase Firestore)
+      onProgress?.(88, 'Menyiapkan data tiket agar terbaca pada aplikasi (tercatat di Firebase setelah disampling)...');
       try {
         const serverSyncRes = await callServerApi('/sync-tickets', 'POST', {
           tickets: parsed.data,
@@ -1992,7 +1954,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         console.warn('Server sync notice (offline/Netlify mode):', srvErr);
       }
 
-      onProgress?.(95, 'Memperbarui konfigurasi sheet & sinkronisasi status...');
+      onProgress?.(95, 'Memperbarui status sinkronisasi di aplikasi...');
 
       const dates = merged.nextTickets.map((t: Ticket) => t.tanggalTiket).filter(Boolean).sort();
       const minDate = dates[0] || '';
@@ -2011,14 +1973,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      onProgress?.(100, `Sinkronisasi selesai! ${merged.addedCount} data baru diproses (Total aktif: ${merged.totalCount} tiket).`);
+      onProgress?.(100, `Sinkronisasi selesai! ${merged.addedCount} data siap di aplikasi (tercatat ke Firebase saat disampling).`);
       return {
         success: true,
         message: mode === 'use_data'
-          ? `Sinkronisasi berhasil. Data baru diterapkan (${merged.addedCount} pembaruan), data yang sudah disampling & dikalibrasi aman terjaga.`
-          : `Penambahan data berhasil. ${merged.addedCount} tiket baru ditambahkan tanpa duplikasi, total aktif: ${merged.totalCount} tiket.`,
+          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket terbaca di aplikasi (${merged.addedCount} pembaruan) dan akan tercatat ke Firebase setelah dilakukan penilaian sampling.`
+          : `Penambahan data berhasil. ${merged.addedCount} tiket baru terbaca di aplikasi (total ${merged.totalCount} tiket) dan akan tercatat ke Firebase setelah disampling.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2044,18 +2005,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         throw new Error('Tidak ditemukan data baris tiket yang valid dalam berkas Excel ini.');
       }
 
-      onProgress?.(85, `Memproses ${parsed.data.length} tiket & memperbarui database...`);
+      onProgress?.(85, `Memproses ${parsed.data.length} tiket & memuat ke aplikasi...`);
 
-      // 1. Authoritative Merge & Local State Update
+      // 1. Authoritative Merge & Local State Update (belum disimpan ke Firebase sebelum disampling)
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, 'use_data');
       setTickets(merged.nextTickets);
       safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
 
-      // 2. Persist to Firestore across all devices and Netlify
-      onProgress?.(92, 'Menyimpan data ke Cloud Database Firestore...');
-      await saveTicketsToFirestore(merged.nextTickets, 'use_data');
-
-      // 3. Sync to Backend Server (if running)
+      // 2. Sync to Backend Server (app runtime state, tanpa menulis ke Firebase Firestore)
+      onProgress?.(92, 'Menyiapkan data tiket agar terbaca pada aplikasi...');
       try {
         const serverSyncRes = await callServerApi('/sync-tickets', 'POST', {
           tickets: parsed.data,
@@ -2086,13 +2044,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(newConfig);
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-      safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      onProgress?.(100, `Impor selesai! ${merged.addedCount} data baru ditambahkan (Total: ${merged.totalCount} tiket).`);
+      onProgress?.(100, `Impor selesai! ${merged.totalCount} data siap di aplikasi (tercatat ke Firebase saat disampling).`);
 
       return {
         success: true,
-        message: `Impor Excel berhasil. ${merged.addedCount} data baru ditambahkan, catatan data sebelumnya tetap aman.`,
+        message: `Impor Excel berhasil. ${merged.addedCount} data baru terbaca di aplikasi dan baru akan tercatat ke Firebase setelah dilakukan penilaian sampling.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2114,17 +2071,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const sampleCSV = generateSampleGoogleSheetCSV();
     const parsed = await parseCSV(sampleCSV);
 
-    onProgress?.(70, 'Memuat tiket ke database...');
+    onProgress?.(70, 'Memuat tiket ke aplikasi...');
 
-    // 1. Authoritative Merge & Local State Update
+    // 1. Authoritative Merge & Local State Update (belum disimpan ke Firebase sebelum disampling)
     const merged = mergeTicketsList(tickets, parsed.data, evaluations, 'use_data');
     setTickets(merged.nextTickets);
     safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
 
-    // 2. Persist to Firestore across all devices and Netlify
-    await saveTicketsToFirestore(merged.nextTickets, 'use_data');
-
-    // 3. Sync to Backend Server (if running)
+    // 2. Sync to Backend Server (app runtime state, tanpa menulis ke Firebase Firestore)
     try {
       const serverSyncRes = await callServerApi('/sync-tickets', 'POST', {
         tickets: parsed.data,
@@ -2155,13 +2109,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(newConfig);
     setFilters((prev) => ({ ...prev, periode: 'all' }));
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
-    safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-    onProgress?.(100, `Dataset sampel berhasil dimuat (${merged.totalCount} tiket aktif).`);
+    onProgress?.(100, `Dataset sampel berhasil dimuat di aplikasi (${merged.totalCount} tiket aktif).`);
 
     return {
       success: true,
-      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif).`,
+      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif di aplikasi; tercatat di Firebase setelah disampling).`,
       count: merged.totalCount,
     };
   };
@@ -2209,20 +2162,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(nextConfig);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextConfig));
 
-    // Persist to Firestore
-    if (nextTickets.length === 0) {
-      safeSetDoc(doc(db, 'system_data', 'tickets_bundle'), {
-        tickets: [],
-        chunkCount: 0,
-        totalCount: 0,
-        updatedAt: formatJakartaTime(new Date()),
-        mode: 'clear_synced',
-      });
-    } else {
-      await saveTicketsToFirestore(nextTickets, scope);
-    }
-    safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
-
     let serverMessage: string | undefined;
     try {
       const serverRes = await callServerApi('/clear-synced-tickets', 'POST', { scope });
@@ -2256,17 +2195,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (parsed.data.length === 0) {
         return { success: false, count: 0, error: 'Format CSV tidak valid atau baris kosong.' };
       }
-      onProgress?.(75, `Memvalidasi ${parsed.data.length} baris tiket & menyimpan ke database...`);
+      onProgress?.(75, `Memvalidasi ${parsed.data.length} baris tiket & memuat ke aplikasi...`);
 
-      // 1. Authoritative Merge & Local State Update
+      // 1. Authoritative Merge & Local State Update (belum disimpan ke Firebase sebelum disampling)
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, 'append_data');
       setTickets(merged.nextTickets);
       safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
 
-      // 2. Persist to Firestore across all devices and Netlify
-      await saveTicketsToFirestore(merged.nextTickets, 'append_data');
-
-      // 3. Sync to Backend Server (if running)
+      // 2. Sync to Backend Server (app runtime state, tanpa menulis ke Firebase Firestore)
       try {
         const syncRes = await callServerApi('/sync-tickets', 'POST', {
           tickets: parsed.data,
@@ -2424,8 +2360,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setEvaluations((prev) => [newEvaluation, ...prev]);
 
-    safeSetDoc(doc(db, 'evaluations', samplingId), newEvaluation);
-    safeSetDoc(doc(db, 'tickets', ticket.nomorTiket), { ...ticket, sampled: true, samplingId }, { merge: true });
+    // Data baru tercatat ke database Firebase setelah dilakukan penilaian sampling
+    const sampledTicketPayload: Ticket = { ...ticket, sampled: true, samplingId };
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(samplingId)), newEvaluation);
+    safeSetDoc(doc(db, 'tickets', toSafeDocId(ticket.nomorTiket)), sampledTicketPayload, { merge: true });
 
     callServerApi('/evaluation', 'POST', { evaluation: newEvaluation });
 
@@ -2446,18 +2384,30 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const ticketNumbersToReset = new Set(toDelete.map((e) => e.nomorTiket));
-      const docRefs = toDelete.map((e) => doc(db, 'evaluations', e.id));
-      await batchDeleteDocs(docRefs);
+      const evalDocRefs = toDelete.map((e) => doc(db, 'evaluations', toSafeDocId(e.id)));
+      const ticketDocRefs = Array.from(ticketNumbersToReset)
+        .filter(Boolean)
+        .map((no) => doc(db, 'tickets', toSafeDocId(no)));
+      await batchDeleteDocs([...evalDocRefs, ...ticketDocRefs]);
 
       const deleteIds = new Set(toDelete.map((e) => e.id));
-      setEvaluations((prev) => prev.filter((e) => !deleteIds.has(e.id)));
+      const remainingEvaluations = evaluations.filter((e) => !deleteIds.has(e.id));
+      setEvaluations(remainingEvaluations);
+
+      if (remainingEvaluations.length === 0) {
+        safeSetDoc(doc(db, 'system_data', 'evaluations_bundle'), {
+          evaluations: [],
+          totalCount: 0,
+          updatedAt: formatJakartaTime(new Date()),
+        });
+      } else {
+        await saveEvaluationsToFirestore(remainingEvaluations);
+      }
 
       setTickets((prev) =>
         prev.map((t) => {
           if (ticketNumbersToReset.has(t.nomorTiket)) {
-            const updated = { ...t, sampled: false, samplingId: undefined };
-            safeSetDoc(doc(db, 'tickets', t.nomorTiket), updated, { merge: true });
-            return updated;
+            return { ...t, sampled: false, samplingId: undefined };
           }
           return t;
         })
@@ -3373,11 +3323,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       onProgress?.(95, 'Menyinkronkan ke Cloud Database...');
 
-      // 3. Persist bundles & docs to Firestore (best-effort)
+      // 3. Persist ONLY sampled evaluations & sampled tickets to Firestore (best-effort)
       try {
         await saveEvaluationsToFirestore(updatedEvals);
-        await saveTicketsToFirestore(allUpdatedTickets, 'append_data');
-        safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+        await saveSampledTicketsToFirestore(newTickets);
 
         if (!firestoreQuotaExceededGlobal) {
           if (newUsersToSave.length > 0) {
@@ -3391,17 +3340,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           const batchItems = newEvaluations.map((e) => ({
             path: 'evaluations',
-            id: e.id,
+            id: toSafeDocId(e.id),
             data: e,
           }));
           await batchSetDocs(batchItems);
-
-          const ticketBatchItems = newTickets.map((t) => ({
-            path: 'tickets',
-            id: t.nomorTiket,
-            data: t,
-          }));
-          await batchSetDocs(ticketBatchItems);
         }
       } catch (fsErr) {
         console.warn('Firestore sync deferred during Excel import:', fsErr);
@@ -3752,7 +3694,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.removeItem(STORAGE_KEYS.CALIBRATIONS);
     safeStorage.removeItem(STORAGE_KEYS.USERS_LIST);
     safeStorage.removeItem(STORAGE_KEYS.SHEET);
-    safeSetDoc(doc(db, 'system_data', 'tickets_bundle'), { tickets: [], totalCount: 0, updatedAt: formatJakartaTime(new Date()) });
     safeSetDoc(doc(db, 'system_data', 'evaluations_bundle'), { evaluations: [], totalCount: 0, updatedAt: formatJakartaTime(new Date()) });
   };
 
