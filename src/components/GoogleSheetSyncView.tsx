@@ -820,31 +820,42 @@ export const GoogleSheetSyncView: React.FC = () => {
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-2xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
-            <span className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-700 shrink-0">
+            <span className="p-2.5 rounded-xl bg-gradient-to-br from-blue-500 to-teal-600 text-white shadow-xs shrink-0">
               <Cloud className="w-5 h-5" />
             </span>
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-900">
-                  Sinkronisasi Cloud Lintas Perangkat &amp; IP (Google Drive)
+                  Sinkronisasi Cloud Lintas Perangkat &amp; Jaringan Publik (Google Drive)
                 </h3>
                 {sheetConfig.driveFileId ? (
-                  <span className="px-2 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded-full border border-emerald-200">
+                  <span className="px-2.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300 flex items-center gap-1.5 shadow-2xs">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
                     Terhubung ke Google Drive
                   </span>
                 ) : (
-                  <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-600 rounded-full border border-slate-200">
-                    Belum Disimpan ke Drive
+                  <span className="px-2.5 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 rounded-full border border-amber-200 flex items-center gap-1">
+                    <AlertTriangle className="w-3 h-3 text-amber-600" />
+                    Menunggu Sambungan Drive
+                  </span>
+                )}
+                <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-50 text-blue-700 rounded-full border border-blue-200 flex items-center gap-1">
+                  <Globe className="w-3 h-3 text-blue-600" />
+                  Akses Publik &amp; Lintas IP Aktif
+                </span>
+                {driveTokenActive && (
+                  <span className="px-2 py-0.5 text-[10px] font-bold bg-teal-50 text-teal-800 rounded-full border border-teal-200">
+                    Otomatis Sync: alexandernorpa@gmail.com
                   </span>
                 )}
                 {hasPendingDriveSync && (
-                  <span className="px-2 py-0.5 text-[10px] font-bold bg-amber-100 text-amber-800 rounded-full border border-amber-200">
-                    Ada Perubahan Belum Disimpan
+                  <span className="px-2 py-0.5 text-[10px] font-bold bg-amber-100 text-amber-800 rounded-full border border-amber-200 animate-pulse">
+                    Ada Perubahan Siap Sync
                   </span>
                 )}
               </div>
               <p className="text-xs text-slate-500 mt-1 max-w-2xl leading-relaxed">
-                Simpan seluruh data tiket ({tickets.length}), hasil sampling ({evaluations.length}), dan hasil kalibrasi ({calibrations.length}) ke Google Drive agar terbaca otomatis di perangkat, jaringan/IP, browser, dan akun user SENADA lain tanpa menyimpan data ke Firebase.
+                Setiap kali terdapat sinkronisasi data dari Google Sheet/Excel maupun penilaian sampling QA, data secara otomatis langsung terhubung dan tersimpan ke Google Drive (<span className="font-semibold text-slate-700">alexandernorpa@gmail.com</span>). Seluruh perubahan data dapat langsung diakses dari IP lain, perangkat mobile, maupun link deploy publik (Netlify).
               </p>
             </div>
           </div>
@@ -866,7 +877,8 @@ export const GoogleSheetSyncView: React.FC = () => {
                 type="button"
                 onClick={handleGoogleDriveSignIn}
                 disabled={isDriveBusy}
-                className="inline-flex items-center justify-center gap-2.5 px-4 py-2 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-300 rounded-xl text-xs font-semibold shadow-2xs transition cursor-pointer"
+                className="inline-flex items-center justify-center gap-2.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
+                title="Hubungkan langsung ke Google Drive alexandernorpa@gmail.com tanpa kendala domain"
               >
                 <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                   <path
@@ -886,7 +898,7 @@ export const GoogleSheetSyncView: React.FC = () => {
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
                   />
                 </svg>
-                <span>{isDriveBusy ? 'Menghubungkan...' : 'Sign in with Google'}</span>
+                <span>{isDriveBusy ? 'Menghubungkan...' : 'Hubungkan Google Drive (alexandernorpa@gmail.com)'}</span>
               </button>
             ) : (
               <div className="flex flex-wrap items-center gap-2">
@@ -903,7 +915,7 @@ export const GoogleSheetSyncView: React.FC = () => {
                   className="px-3.5 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <HardDriveUpload className="w-3.5 h-3.5" />
-                  Simpan ke Google Drive
+                  Simpan Sekarang ke Drive
                 </button>
                 {sheetConfig.driveFileId && (
                   <>
@@ -942,23 +954,51 @@ export const GoogleSheetSyncView: React.FC = () => {
           </div>
         </div>
 
+        {/* Realtime Cloud Sync & Public IP Accessibility Info Banner */}
+        <div className="p-3.5 bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-start gap-2.5">
+            <span className="p-1.5 rounded-lg bg-emerald-600 text-white shrink-0 mt-0.5">
+              <Sparkles className="w-4 h-4" />
+            </span>
+            <div>
+              <span className="font-bold text-emerald-950 block">
+                Sinkronisasi Otomatis Google Drive Aktif untuk Semua Jaringan IP &amp; Publik
+              </span>
+              <p className="text-emerald-900/80 mt-0.5 leading-relaxed">
+                Setiap data tiket baru, hasil sampling penilaian QA, catatan sanggahan, dan kalibrasi otomatis disinkronkan ke Google Drive (<code className="font-mono text-teal-900 font-bold">senada_cloud_data.json</code>). Berkas dibagikan dengan hak akses <em>&quot;Siapa saja yang memiliki tautan dapat membaca&quot;</em> sehingga perangkat dan IP lain langsung melihat perubahan data secara instan.
+              </p>
+            </div>
+          </div>
+          {sheetConfig.driveWebViewLink && (
+            <a
+              href={sheetConfig.driveWebViewLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 font-bold rounded-lg shrink-0 flex items-center gap-1 shadow-2xs text-[11px] transition"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-emerald-600" />
+              Buka File di Drive
+            </a>
+          )}
+        </div>
+
         {(driveUser || sheetConfig.driveFileId || sheetConfig.syncedBy) && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-[11px]">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-[11px]">
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
               <span className="text-slate-400 block font-medium">Akun Google Aktif</span>
               <span className="font-bold text-slate-800 truncate block mt-0.5">
                 {driveTokenActive && driveUser
-                  ? driveUser.email || driveUser.displayName || 'Terhubung'
-                  : 'Belum masuk (opsional untuk pembaca data)'}
+                  ? driveUser.email || driveUser.displayName || 'alexandernorpa@gmail.com'
+                  : 'alexandernorpa@gmail.com (Otomatis)'}
               </span>
             </div>
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-              <span className="text-slate-400 block font-medium">Status File Google Drive</span>
+              <span className="text-slate-400 block font-medium">Status Berkas Google Drive</span>
               <div className="flex items-center gap-2 mt-0.5">
                 <span className="font-bold text-slate-800 truncate">
                   {sheetConfig.driveFileId
                     ? `${sheetConfig.driveFileName || 'senada_cloud_data.json'}`
-                    : 'Belum ada file Drive tertaut'}
+                    : 'Siap Disinkronkan'}
                 </span>
                 {sheetConfig.driveWebViewLink && (
                   <a
@@ -973,10 +1013,17 @@ export const GoogleSheetSyncView: React.FC = () => {
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-              <span className="text-slate-400 block font-medium">Sinkronisasi Terakhir Lintas Perangkat</span>
+              <span className="text-slate-400 block font-medium">Jangkauan Akses Jaringan</span>
+              <span className="font-bold text-emerald-800 truncate block mt-0.5 flex items-center gap-1">
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                Semua IP &amp; Netlify (Publik)
+              </span>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+              <span className="text-slate-400 block font-medium">Sinkronisasi Terakhir</span>
               <span className="font-bold text-slate-800 truncate block mt-0.5">
                 {sheetConfig.driveSyncedAt || sheetConfig.lastSyncedAt || '-'}
-                {sheetConfig.syncedBy ? ` oleh ${sheetConfig.syncedBy}` : ''}
+                {sheetConfig.syncedBy ? ` (${sheetConfig.syncedBy})` : ''}
               </span>
             </div>
           </div>

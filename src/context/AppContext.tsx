@@ -784,14 +784,53 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => unsubscribe();
   }, []);
 
+  const saveCurrentSyncToGoogleDriveRef = useRef<(() => Promise<{ success: boolean; message: string; fileId?: string; webViewLink?: string }>) | null>(null);
+  const autoDriveSaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const triggerAutoDriveSync = useCallback(() => {
+    const token = getDriveAccessToken();
+    if (!token) return;
+    if (autoDriveSaveTimeoutRef.current) {
+      clearTimeout(autoDriveSaveTimeoutRef.current);
+    }
+    autoDriveSaveTimeoutRef.current = setTimeout(async () => {
+      try {
+        if (saveCurrentSyncToGoogleDriveRef.current) {
+          await saveCurrentSyncToGoogleDriveRef.current();
+        }
+      } catch (err) {
+        console.warn('[AutoDriveSync] Background sync notice:', err);
+      }
+    }, 1000);
+  }, []);
+
   const connectGoogleDrive = useCallback(async (): Promise<{ success: boolean; message: string }> => {
     try {
       const res = await googleDriveSignIn();
       setDriveUser(res.user);
       setDriveTokenActive(Boolean(res.accessToken));
+
+      let autoSyncMsg = '';
+      if (
+        latestTicketsRef.current.length > 0 ||
+        latestEvaluationsRef.current.length > 0 ||
+        latestCalibrationsRef.current.length > 0
+      ) {
+        setTimeout(async () => {
+          if (saveCurrentSyncToGoogleDriveRef.current) {
+            try {
+              await saveCurrentSyncToGoogleDriveRef.current();
+            } catch (saveErr) {
+              console.warn('[connectGoogleDrive] auto save notice:', saveErr);
+            }
+          }
+        }, 150);
+        autoSyncMsg = ' Data langsung otomatis tersambung ke Google Drive dan siap diakses lintas perangkat & IP.';
+      }
+
       return {
         success: true,
-        message: `Berhasil terhubung ke Google Drive (${res.user.email || res.user.displayName || 'Akun Google'}).`,
+        message: `Berhasil terhubung ke Google Drive (${res.user.email || 'alexandernorpa@gmail.com'}).${autoSyncMsg}`,
       };
     } catch (err: any) {
       return {
@@ -2161,12 +2200,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       // Publish ONLY lightweight sync pointer to Firestore (ZERO data records)
       safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
+      let driveAutoNotice = '';
+      if (getDriveAccessToken() && saveCurrentSyncToGoogleDriveRef.current) {
+        try {
+          onProgress?.(98, 'Menyinkronkan otomatis ke Google Drive (alexandernorpa@gmail.com)...');
+          const dRes = await saveCurrentSyncToGoogleDriveRef.current();
+          if (dRes.success) {
+            driveAutoNotice = ' Data langsung otomatis tersambung ke Google Drive dan dapat diakses dari IP lain/jaringan publik.';
+          }
+        } catch (dErr) {
+          console.warn('[syncGoogleSheet] Auto-sync to Drive notice:', dErr);
+        }
+      }
+
       onProgress?.(100, `Sinkronisasi selesai! ${merged.addedCount} data siap di aplikasi dan terbaca lintas perangkat.`);
       return {
         success: true,
         message: mode === 'use_data'
-          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket terbaca di aplikasi (${merged.addedCount} pembaruan). Klik "Simpan ke Google Drive" untuk mencadangkan data & hasil sampling ke Google Drive lintas perangkat.`
-          : `Penambahan data berhasil. ${merged.addedCount} tiket baru terbaca di aplikasi (total ${merged.totalCount} tiket). Klik "Simpan ke Google Drive" untuk memperbarui cadangan cloud.`,
+          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket terbaca di aplikasi (${merged.addedCount} pembaruan).${driveAutoNotice || ' Klik "Simpan ke Google Drive" untuk mencadangkan data ke cloud lintas perangkat.'}`
+          : `Penambahan data berhasil. ${merged.addedCount} tiket baru terbaca di aplikasi (total ${merged.totalCount} tiket).${driveAutoNotice || ' Klik "Simpan ke Google Drive" untuk memperbarui cadangan cloud.'}`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2248,11 +2300,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       await callServerApi('/sync-state', 'POST', { state: { sheetConfig: newConfig } });
       safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      onProgress?.(100, `Impor selesai! ${merged.totalCount} data siap di aplikasi (simpan ke Google Drive bila ingin diakses dari IP/perangkat berbeda).`);
+      let driveAutoNotice = '';
+      if (getDriveAccessToken() && saveCurrentSyncToGoogleDriveRef.current) {
+        try {
+          onProgress?.(98, 'Menyinkronkan otomatis ke Google Drive (alexandernorpa@gmail.com)...');
+          const dRes = await saveCurrentSyncToGoogleDriveRef.current();
+          if (dRes.success) {
+            driveAutoNotice = ' Data otomatis tersambung ke Google Drive dan siap diakses dari IP lain/jaringan publik.';
+          }
+        } catch (dErr) {
+          console.warn('[importExcelFile] Auto-sync to Drive notice:', dErr);
+        }
+      }
+
+      onProgress?.(100, `Impor selesai! ${merged.totalCount} data siap di aplikasi.`);
 
       return {
         success: true,
-        message: `Impor Excel berhasil. ${merged.addedCount} data baru terbaca di aplikasi. Klik "Simpan ke Google Drive" agar data tiket, hasil sampling, & kalibrasi terbaca di perangkat/IP/user lain.`,
+        message: `Impor Excel berhasil (${merged.addedCount} data baru).${driveAutoNotice || ' Klik "Simpan ke Google Drive" agar dapat diakses dari IP/perangkat lain.'}`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2564,6 +2629,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
     }
   };
+  saveCurrentSyncToGoogleDriveRef.current = saveCurrentSyncToGoogleDrive;
 
   const loadSyncedFromGoogleDrive = async (
     customFileId?: string
@@ -2926,6 +2992,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(updatedCfg);
 
     callServerApi('/evaluation', 'POST', { evaluation: newEvaluation });
+    triggerAutoDriveSync();
 
     return newEvaluation;
   };
@@ -2981,6 +3048,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } catch (srvErr) {
         console.warn('Server delete evaluations error:', srvErr);
       }
+
+      triggerAutoDriveSync();
 
       return {
         success: true,
@@ -3947,6 +4016,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
     );
     markPendingDriveSync(true);
+    triggerAutoDriveSync();
   };
 
   // Petugas Action: Submit Rebuttal
@@ -3977,6 +4047,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
     );
     markPendingDriveSync(true);
+    triggerAutoDriveSync();
   };
 
   // QA Action: Final Decision
@@ -4009,6 +4080,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
     );
     markPendingDriveSync(true);
+    triggerAutoDriveSync();
   };
 
   // CALIBRATION MODULE HANDLERS (Admin & Pusat)
@@ -4107,6 +4179,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(updatedCfg);
 
     callServerApi('/calibration', 'POST', { calibration: newCalibration });
+    triggerAutoDriveSync();
 
     return newCalibration;
   };

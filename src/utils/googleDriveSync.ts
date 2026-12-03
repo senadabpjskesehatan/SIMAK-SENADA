@@ -292,19 +292,40 @@ export async function downloadSyncedDataFromDrive(
     }
   }
 
-  // 3. Static/Netlify CORS fallback
+  // 3. Direct Google Drive public download links (when file is shared with anyone reader)
+  if (!rawText) {
+    const directDownloadUrls = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+    ];
+    for (const url of directDownloadUrls) {
+      if (rawText) break;
+      try {
+        const res = await fetch(url, { redirect: 'follow' });
+        const text = await res.text();
+        if (res.ok && text.trim() && !text.trim().startsWith('<!DOCTYPE') && !text.trim().startsWith('<html')) {
+          rawText = text;
+        }
+      } catch {
+        // try next
+      }
+    }
+  }
+
+  // 4. Static/Netlify CORS proxies fallback for cross-IP access
   if (!rawText) {
     const driveDownloadUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
     const corsProxies = [
       `https://api.allorigins.win/raw?url=${encodeURIComponent(driveDownloadUrl)}`,
       `https://corsproxy.io/?url=${encodeURIComponent(driveDownloadUrl)}`,
+      `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(driveDownloadUrl)}`,
     ];
     for (const url of corsProxies) {
       if (rawText) break;
       try {
         const res = await fetch(url);
         const text = await res.text();
-        if (res.ok && text.trim() && !text.trim().startsWith('<')) {
+        if (res.ok && text.trim() && !text.trim().startsWith('<!DOCTYPE') && !text.trim().startsWith('<html')) {
           rawText = text;
         }
       } catch {
@@ -315,7 +336,7 @@ export async function downloadSyncedDataFromDrive(
 
   if (!rawText || !rawText.trim()) {
     throw new Error(
-      'Gagal mengunduh data sinkron dari Google Drive. Pastikan file telah dibagikan atau masuk dengan Google.'
+      'Gagal mengunduh data sinkron dari Google Drive. Pastikan file telah disimpan dengan izin pembaca publik atau hubungkan akun Google.'
     );
   }
 
