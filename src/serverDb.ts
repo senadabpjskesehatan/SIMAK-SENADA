@@ -257,6 +257,77 @@ export function syncTicketsInDb(
 }
 
 /**
+ * Delete previously synchronized tickets from server DB
+ */
+export function clearSyncedTicketsInDb(
+  scope: 'unsampled_only' | 'all_synced' = 'all_synced'
+): { deletedCount: number; remainingCount: number; db: ServerDatabase; message: string } {
+  const db = loadServerDb();
+  const previousCount = db.tickets.length;
+
+  if (scope === 'unsampled_only') {
+    const evalTicketSet = new Set(
+      db.evaluations.map((e) => String(e.nomorTiket || '').trim()).filter(Boolean)
+    );
+    const remaining = db.tickets.filter(
+      (t) => Boolean(t.sampled) || evalTicketSet.has(String(t.nomorTiket || '').trim())
+    );
+    const deletedCount = Math.max(0, previousCount - remaining.length);
+    db.tickets = remaining;
+
+    if (remaining.length === 0) {
+      db.sheetConfig = {
+        url: '',
+        autoSync: false,
+        totalSyncedRows: 0,
+        status: 'idle',
+      };
+    } else {
+      const dates = remaining.map((t) => t.tanggalTiket).filter(Boolean).sort();
+      const minDate = dates[0] || '';
+      const maxDate = dates[dates.length - 1] || '';
+      const dateRange =
+        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
+      db.sheetConfig = {
+        ...db.sheetConfig,
+        totalSyncedRows: remaining.length,
+        dateRange,
+      };
+    }
+
+    saveServerDb(db);
+    return {
+      deletedCount,
+      remainingCount: remaining.length,
+      db,
+      message:
+        remaining.length === 0
+          ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi.`
+          : `Berhasil menghapus ${deletedCount} tiket yang belum disampling (${remaining.length} tiket yang sudah disampling tetap dipertahankan).`,
+    };
+  }
+
+  db.tickets = [];
+  db.sheetConfig = {
+    url: '',
+    autoSync: false,
+    totalSyncedRows: 0,
+    status: 'idle',
+  };
+  saveServerDb(db);
+
+  return {
+    deletedCount: previousCount,
+    remainingCount: 0,
+    db,
+    message:
+      previousCount > 0
+        ? `Berhasil menghapus seluruh ${previousCount} data tiket hasil sinkronisasi dan mereset status sinkron.`
+        : 'Data sinkronisasi berhasil dibersihkan.',
+  };
+}
+
+/**
  * Save sampling evaluation and update ticket in server DB
  */
 export function saveEvaluationInDb(evaluation: SamplingEvaluation): ServerDatabase {

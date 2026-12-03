@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
-import { SamplingEvaluation, IndicatorScore, CalibrationRecord } from '../types';
+import { SamplingEvaluation, IndicatorScore, CalibrationRecord, Indicator } from '../types';
+import { DEFAULT_NILAI_OPTIONS, getOptionPercentage } from '../data/mockData';
 import {
   GitCompare,
   History,
@@ -53,6 +54,8 @@ export const CalibrationView: React.FC = () => {
   // Calibration Form State (Sub-tab: Isi Kalibrasi)
   const [selectedEvaluation, setSelectedEvaluation] = useState<SamplingEvaluation | null>(null);
   const [calibratorScores, setCalibratorScores] = useState<Record<string, number>>({});
+  const [calibratorSelectedNilaiMap, setCalibratorSelectedNilaiMap] = useState<Record<string, string>>({});
+  const [calibratorIndicatorNotes, setCalibratorIndicatorNotes] = useState<Record<string, string>>({});
   const [calibratorNotes, setCalibratorNotes] = useState('');
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -154,19 +157,62 @@ export const CalibrationView: React.FC = () => {
     });
   }, [calibrations, qaCalibrations, isQA, isRecordForCurrentQA, historyCalibratorFilter, historySearch, currentUser]);
 
+  const getEnabledOptions = useCallback((ind: Indicator) => {
+    return ind.pilihanNilai && ind.pilihanNilai.length > 0
+      ? ind.pilihanNilai.filter((p) => p.enabled)
+      : DEFAULT_NILAI_OPTIONS.filter((p) => p.enabled);
+  }, []);
+
+  const resolveOptionFromScore = useCallback(
+    (ind: Indicator, existing?: IndicatorScore) => {
+      const pilihan = getEnabledOptions(ind);
+      if (existing?.selectedNilai) {
+        const exactNilai = pilihan.find((p) => p.nilai === existing.selectedNilai);
+        if (exactNilai) return exactNilai;
+      }
+      if (existing) {
+        const numericFirst = [...pilihan].sort((a, b) => {
+          if (a.nilai === 'N/A' && b.nilai !== 'N/A') return 1;
+          if (a.nilai !== 'N/A' && b.nilai === 'N/A') return -1;
+          return 0;
+        });
+        const exactPct = numericFirst.find((p) => getOptionPercentage(p) === existing.score);
+        if (exactPct) return exactPct;
+
+        const candidates = numericFirst.filter((p) => p.nilai !== 'N/A');
+        const pool = candidates.length > 0 ? candidates : pilihan;
+        if (pool.length > 0) {
+          return pool.reduce((best, curr) => {
+            const diffBest = Math.abs(getOptionPercentage(best) - existing.score);
+            const diffCurr = Math.abs(getOptionPercentage(curr) - existing.score);
+            return diffCurr < diffBest ? curr : best;
+          }, pool[0]);
+        }
+      }
+      return pilihan[pilihan.length - 1] || pilihan[0] || DEFAULT_NILAI_OPTIONS[4];
+    },
+    [getEnabledOptions]
+  );
+
   // --- SUBTAB 1: ISI KALIBRASI HANDLERS ---
   const handleStartCalibration = (item: SamplingEvaluation) => {
     setSelectedEvaluation(item);
     setCalibratorNotes('');
 
-    // Pre-populate with baseline or neutral values
+    // Pre-populate with QA's score & matching dropdown option as baseline
     const initScores: Record<string, number> = {};
+    const initNilaiMap: Record<string, string> = {};
+    const initNotes: Record<string, string> = {};
     indicators.forEach((ind) => {
-      // Find QA's score as reference or start fresh
-      const qaScore = item.scores.find((s) => s.indicatorId === ind.id)?.score ?? 85;
-      initScores[ind.id] = qaScore;
+      const qaScoreObj = item.scores.find((s) => s.indicatorId === ind.id);
+      const matchedOpt = resolveOptionFromScore(ind, qaScoreObj);
+      initNilaiMap[ind.id] = matchedOpt.nilai;
+      initScores[ind.id] = getOptionPercentage(matchedOpt);
+      initNotes[ind.id] = '';
     });
     setCalibratorScores(initScores);
+    setCalibratorSelectedNilaiMap(initNilaiMap);
+    setCalibratorIndicatorNotes(initNotes);
   };
 
   // Random pick among uncalibrated evaluations
@@ -187,10 +233,20 @@ export const CalibrationView: React.FC = () => {
       const res = await evaluateTicketWithAI(selectedEvaluation.ticket);
       if (res.success && res.scores) {
         const newScores: Record<string, number> = {};
-        res.scores.forEach((s) => {
-          newScores[s.indicatorId] = s.score;
+        const newNilaiMap: Record<string, string> = {};
+        const newNotes: Record<string, string> = {};
+        indicators.forEach((ind) => {
+          const aiScoreObj = res.scores.find((s) => s.indicatorId === ind.id);
+          const matchedOpt = resolveOptionFromScore(ind, aiScoreObj);
+          newNilaiMap[ind.id] = matchedOpt.nilai;
+          newScores[ind.id] = getOptionPercentage(matchedOpt);
+          if (aiScoreObj?.notes) {
+            newNotes[ind.id] = aiScoreObj.notes;
+          }
         });
         setCalibratorScores(newScores);
+        setCalibratorSelectedNilaiMap(newNilaiMap);
+        setCalibratorIndicatorNotes(newNotes);
         if (res.aiAnalysis?.saran) {
           setCalibratorNotes(`Catatan kalibrator: ${res.aiAnalysis.saran}`);
         }
@@ -202,16 +258,20 @@ export const CalibrationView: React.FC = () => {
     }
   };
 
+  const totalIndicatorWeight = useMemo(() => {
+    return indicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0);
+  }, [indicators]);
+
   // Live calculation of calibrator score & comparison percentage
   const liveCalibratorScore = useMemo(() => {
     if (indicators.length === 0) return 0;
-    const totalBobot = indicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
+    const totalBobot = totalIndicatorWeight || 100;
     const weightedSum = indicators.reduce((acc, ind) => {
-      const sc = calibratorScores[ind.id] ?? 85;
+      const sc = calibratorScores[ind.id] ?? 100;
       return acc + (sc * (ind.bobot || 0));
     }, 0);
     return Math.round((weightedSum / totalBobot) * 10) / 10;
-  }, [indicators, calibratorScores]);
+  }, [indicators, totalIndicatorWeight, calibratorScores]);
 
   const liveComparison = useMemo(() => {
     if (!selectedEvaluation) return { gap: 0, percentage: 100 };
@@ -229,11 +289,18 @@ export const CalibrationView: React.FC = () => {
     e.preventDefault();
     if (!selectedEvaluation) return;
 
-    const formattedScores: IndicatorScore[] = indicators.map((ind) => ({
-      indicatorId: ind.id,
-      score: calibratorScores[ind.id] ?? 85,
-      notes: `Kalibrasi: ${calibratorScores[ind.id] ?? 85}`,
-    }));
+    const formattedScores: IndicatorScore[] = indicators.map((ind) => {
+      const pilihan = getEnabledOptions(ind);
+      const fallbackNilai = (pilihan[pilihan.length - 1] || pilihan[0])?.nilai || '3';
+      const selectedNilai = calibratorSelectedNilaiMap[ind.id] || fallbackNilai;
+      const score = calibratorScores[ind.id] ?? 100;
+      return {
+        indicatorId: ind.id,
+        score,
+        selectedNilai,
+        notes: calibratorIndicatorNotes[ind.id] || `Kalibrasi Nilai ${selectedNilai} (${score}%)`,
+      };
+    });
 
     const result = createCalibration({
       samplingEvaluation: selectedEvaluation,
@@ -827,60 +894,93 @@ export const CalibrationView: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Scoring Sliders per Indicator */}
-                  <div className="space-y-3">
-                    <div className="font-bold text-slate-800 flex items-center justify-between">
-                      <span>Penilaian Kalibrator per Indikator Mutu (Metode Sampling Standar):</span>
-                      <span className="text-[11px] text-purple-800 font-semibold">
-                        Geser slider atau masukkan angka 0-100
+                  {/* Scoring Dropdowns per Indicator (Matching QA Sampling Method) */}
+                  <div>
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                        <Sliders className="w-3.5 h-3.5 text-purple-700" />
+                        Penilaian per Indikator Mutu (Metode Sampling Quality Assurance)
+                      </h3>
+                      <span className="text-xs text-slate-500 font-medium">
+                        Total Bobot:{' '}
+                        <span className={totalIndicatorWeight === 100 ? 'text-purple-700 font-bold' : 'text-rose-600 font-bold'}>
+                          {totalIndicatorWeight}%
+                        </span>
                       </span>
                     </div>
 
-                    <div className="space-y-3">
+                    <div className="space-y-4">
                       {indicators.map((ind, idx) => {
-                        const score = calibratorScores[ind.id] ?? 85;
-                        const qaScore = selectedEvaluation.scores.find((s) => s.indicatorId === ind.id)?.score ?? '-';
+                        const pilihanNilai = getEnabledOptions(ind);
+                        const fallbackNilai = (pilihanNilai[pilihanNilai.length - 1] || pilihanNilai[0])?.nilai || '3';
+                        const currentNilai = calibratorSelectedNilaiMap[ind.id] || fallbackNilai;
+                        const currentScore = calibratorScores[ind.id] ?? 100;
+                        const selectedOptObj =
+                          pilihanNilai.find((p) => p.nilai === currentNilai) || pilihanNilai[0];
+
+                        const qaScoreObj = selectedEvaluation.scores.find((s) => s.indicatorId === ind.id);
+                        const qaScore = qaScoreObj?.score ?? '-';
+                        const qaNilaiLabel = qaScoreObj?.selectedNilai ? `Nilai ${qaScoreObj.selectedNilai} · ` : '';
+
                         return (
-                          <div key={`cal-ind-${ind.id}-${idx}`} className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div
+                            key={`cal-ind-${ind.id}-${idx}`}
+                            className="bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-3"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                               <div>
-                                <span className="font-bold text-slate-900">{ind.nama}</span>
-                                <span className="text-[10px] font-bold bg-purple-100 text-purple-800 px-1.5 py-0.5 rounded ml-2">
-                                  Bobot {ind.bobot}%
-                                </span>
-                                <div className="text-[10px] text-slate-500 mt-0.5">
-                                  Skor QA Sebelumnya: <strong className="text-teal-700 font-bold">{qaScore}</strong>
+                                <div className="flex items-center gap-2">
+                                  <span className="min-w-6 h-6 px-1.5 rounded-lg bg-purple-700 text-white font-extrabold text-[10px] flex items-center justify-center">
+                                    {ind.nomorSOP ?? idx + 1}
+                                  </span>
+                                  <h4 className="font-bold text-xs text-slate-900">{ind.nama}</h4>
+                                  <span className="text-[10px] font-bold bg-purple-100 text-purple-800 px-1.5 py-0.5 rounded">
+                                    Bobot {ind.bobot}%
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-500 mt-1 pl-7">
+                                  {ind.deskripsi}
+                                </p>
+                                <div className="text-[10px] text-slate-500 mt-1 pl-7">
+                                  Skor QA Sebelumnya:{' '}
+                                  <strong className="text-teal-700 font-bold">
+                                    {qaNilaiLabel}
+                                    {qaScore !== '-' ? `${qaScore}%` : '-'}
+                                  </strong>
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-2 shrink-0">
-                                <span className="text-[11px] text-slate-500">Nilai Kalibrator:</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={100}
-                                  value={score}
+                              <div className="flex items-center gap-2 shrink-0 pl-7 sm:pl-0">
+                                <label className="text-[11px] font-bold text-slate-600">Pilih Nilai:</label>
+                                <select
+                                  value={currentNilai}
                                   onChange={(e) => {
-                                    const val = Math.min(100, Math.max(0, Number(e.target.value) || 0));
-                                    setCalibratorScores((prev) => ({ ...prev, [ind.id]: val }));
+                                    const val = e.target.value;
+                                    setCalibratorSelectedNilaiMap((prev) => ({ ...prev, [ind.id]: val }));
+                                    const chosenOpt = pilihanNilai.find((p) => p.nilai === val);
+                                    const numScore = getOptionPercentage(chosenOpt);
+                                    setCalibratorScores((prev) => ({ ...prev, [ind.id]: numScore }));
                                   }}
-                                  className="w-16 px-2 py-1 text-center font-bold text-xs rounded-lg border border-slate-300 bg-white focus:ring-2 focus:ring-purple-500"
-                                />
-                                <span className="text-slate-400">/ 100</span>
+                                  className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                                >
+                                  {pilihanNilai.map((opt, oIdx) => (
+                                    <option key={`cal-scoring-opt-${ind.id}-${opt.nilai}-${oIdx}`} value={opt.nilai}>
+                                      Nilai {opt.nilai} - {opt.label} ({getOptionPercentage(opt)}%)
+                                    </option>
+                                  ))}
+                                </select>
+                                <span className="bg-purple-700 text-white font-extrabold text-xs px-2.5 py-1.5 rounded-lg shadow-2xs">
+                                  {currentScore}%
+                                </span>
                               </div>
                             </div>
 
-                            <input
-                              type="range"
-                              min={0}
-                              max={100}
-                              value={score}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setCalibratorScores((prev) => ({ ...prev, [ind.id]: val }));
-                              }}
-                              className="w-full accent-purple-700 h-2 bg-slate-200 rounded-lg cursor-pointer"
-                            />
+                            {selectedOptObj?.referensiKetentuan && (
+                              <div className="pl-7 bg-white/80 rounded-lg p-2.5 border border-slate-200 text-[11px] text-slate-600">
+                                <span className="font-bold text-purple-800">Referensi Nilai {currentNilai}:</span>{' '}
+                                {selectedOptObj.referensiKetentuan}
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -1192,14 +1292,20 @@ export const CalibrationView: React.FC = () => {
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {indicators.map((ind, idx) => {
-                          const qa = selectedHistoryItem.scoresQA.find((s) => s.indicatorId === ind.id)?.score ?? '-';
-                          const cal = selectedHistoryItem.scoresKalibrasi.find((s) => s.indicatorId === ind.id)?.score ?? '-';
+                          const qaObj = selectedHistoryItem.scoresQA.find((s) => s.indicatorId === ind.id);
+                          const calObj = selectedHistoryItem.scoresKalibrasi.find((s) => s.indicatorId === ind.id);
+                          const qa = qaObj?.score ?? '-';
+                          const cal = calObj?.score ?? '-';
                           const gap = typeof qa === 'number' && typeof cal === 'number' ? Math.abs(qa - cal) : '-';
                           return (
                             <tr key={`cal-hist-ind-${ind.id}-${idx}`}>
                               <td className="py-2 px-3 font-medium text-slate-800">{ind.nama}</td>
-                              <td className="py-2 px-3 text-center text-teal-700 font-bold">{qa}</td>
-                              <td className="py-2 px-3 text-center text-purple-700 font-bold">{cal}</td>
+                              <td className="py-2 px-3 text-center text-teal-700 font-bold">
+                                {qaObj?.selectedNilai ? `Nilai ${qaObj.selectedNilai} (${qa}%)` : qa}
+                              </td>
+                              <td className="py-2 px-3 text-center text-purple-700 font-bold">
+                                {calObj?.selectedNilai ? `Nilai ${calObj.selectedNilai} (${cal}%)` : cal}
+                              </td>
                               <td className="py-2 px-3 text-center font-semibold text-slate-700">{gap}</td>
                             </tr>
                           );

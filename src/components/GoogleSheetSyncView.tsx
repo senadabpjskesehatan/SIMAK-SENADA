@@ -21,6 +21,8 @@ import {
   Check,
   Sparkles,
   Upload,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import { generateSampleGoogleSheetCSV, cleanCategory } from '../utils/csvParser';
 import { formatJakartaTime } from '../utils/dateUtils';
@@ -32,6 +34,7 @@ export const GoogleSheetSyncView: React.FC = () => {
     syncGoogleSheet,
     importExcelFile,
     loadSampleSheetData,
+    clearSyncedData,
     tickets,
     setActiveTab,
     currentUser,
@@ -40,6 +43,11 @@ export const GoogleSheetSyncView: React.FC = () => {
   // Input state for Google Sheet URL
   const [inputUrl, setInputUrl] = useState(sheetConfig.url || '');
   const excelFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Delete sync modal states
+  const [showDeleteSyncModal, setShowDeleteSyncModal] = useState(false);
+  const [deleteSyncScope, setDeleteSyncScope] = useState<'unsampled_only' | 'all_synced'>('all_synced');
+  const [isDeletingSync, setIsDeletingSync] = useState(false);
 
   // Sync / Loading Progress states
   const [isSyncing, setIsSyncing] = useState(false);
@@ -156,6 +164,34 @@ export const GoogleSheetSyncView: React.FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const hasSyncedData = tickets.length > 0 || Boolean(sheetConfig.lastSyncedAt) || Boolean(sheetConfig.url);
+
+  const handleOpenDeleteSyncModal = () => {
+    setDeleteSyncScope(statistics.sampledCount > 0 ? 'unsampled_only' : 'all_synced');
+    setShowDeleteSyncModal(true);
+  };
+
+  const handleConfirmDeleteSync = async () => {
+    setIsDeletingSync(true);
+    try {
+      const effectiveScope = statistics.sampledCount > 0 ? deleteSyncScope : 'all_synced';
+      const result = await clearSyncedData(effectiveScope);
+      if (result.remainingCount === 0) {
+        setInputUrl('');
+      }
+      setSyncStatus({
+        success: true,
+        message: result.message,
+        count: result.remainingCount,
+        source: 'Hapus Data Sinkron',
+      });
+      setCurrentPage(1);
+      setShowDeleteSyncModal(false);
+    } finally {
+      setIsDeletingSync(false);
+    }
   };
 
   // Quick statistics calculated from active tickets
@@ -432,6 +468,20 @@ export const GoogleSheetSyncView: React.FC = () => {
               >
                 <Layers className="w-3.5 h-3.5" />
                 Tambah Data
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenDeleteSyncModal}
+                disabled={isSyncing || isDeletingSync || !hasSyncedData}
+                className="px-4 py-2.5 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold shadow-2xs flex items-center justify-center gap-1.5 transition cursor-pointer disabled:cursor-not-allowed shrink-0"
+                title={
+                  hasSyncedData
+                    ? 'Hapus data tiket yang telah disinkronkan sebelumnya'
+                    : 'Belum ada data hasil sinkronisasi untuk dihapus'
+                }
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Sinkron
               </button>
             </div>
           </div>
@@ -963,6 +1013,120 @@ export const GoogleSheetSyncView: React.FC = () => {
                   className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
                 >
                   Sampling Tiket Ini
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Hapus Data Sinkron */}
+      {showDeleteSyncModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="bg-rose-900 px-5 py-4 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-rose-300" />
+                <h3 className="text-sm font-bold">Konfirmasi Hapus Data Sinkron</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDeleteSyncModal(false)}
+                disabled={isDeletingSync}
+                className="p-1 rounded-lg text-rose-200 hover:text-white hover:bg-rose-800 transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs text-slate-700">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Total tiket tersinkron saat ini:</span>
+                  <strong className="text-slate-900">{tickets.length.toLocaleString()} tiket</strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Belum disampling:</span>
+                  <strong className="text-emerald-700">
+                    {Math.max(0, tickets.length - statistics.sampledCount).toLocaleString()} tiket
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Sudah disampling QA:</span>
+                  <strong className="text-teal-700">{statistics.sampledCount.toLocaleString()} tiket</strong>
+                </div>
+              </div>
+
+              {statistics.sampledCount > 0 ? (
+                <div className="space-y-2">
+                  <span className="font-bold text-slate-800 block">Pilih cakupan penghapusan:</span>
+                  <label
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                      deleteSyncScope === 'unsampled_only'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                        : 'bg-white border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="delete-sync-scope"
+                      checked={deleteSyncScope === 'unsampled_only'}
+                      onChange={() => setDeleteSyncScope('unsampled_only')}
+                      className="mt-0.5 text-emerald-700"
+                    />
+                    <div>
+                      <span className="font-bold block">Hapus Tiket Belum Disampling Saja (Disarankan)</span>
+                      <span className="text-[11px] text-slate-600">
+                        Menghapus {Math.max(0, tickets.length - statistics.sampledCount)} tiket baru hasil sinkron. Data tiket yang sudah disampling tetap dipertahankan.
+                      </span>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                      deleteSyncScope === 'all_synced'
+                        ? 'bg-rose-50 border-rose-300 text-rose-950'
+                        : 'bg-white border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="delete-sync-scope"
+                      checked={deleteSyncScope === 'all_synced'}
+                      onChange={() => setDeleteSyncScope('all_synced')}
+                      className="mt-0.5 text-rose-700"
+                    />
+                    <div>
+                      <span className="font-bold block">Hapus Semua Data Tiket Hasil Sinkron</span>
+                      <span className="text-[11px] text-slate-600">
+                        Menghapus seluruh {tickets.length} tiket dari daftar sinkronisasi dan mereset tautan/status sinkron. Riwayat nilai evaluasi QA yang sudah tersimpan tetap aman.
+                      </span>
+                    </div>
+                  </label>
+                </div>
+              ) : (
+                <p className="leading-relaxed">
+                  Tindakan ini akan menghapus seluruh <strong>{tickets.length}</strong> data tiket yang telah disinkronkan sebelumnya dan mereset tautan serta status sinkronisasi pada server.
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowDeleteSyncModal(false)}
+                  disabled={isDeletingSync}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteSync}
+                  disabled={isDeletingSync}
+                  className="px-4 py-2 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {isDeletingSync ? 'Menghapus...' : 'Ya, Hapus Sinkron'}
                 </button>
               </div>
             </div>

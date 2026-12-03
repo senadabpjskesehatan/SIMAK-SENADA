@@ -1,3 +1,4 @@
+import http from 'http';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -5,6 +6,7 @@ import dotenv from 'dotenv';
 import {
   getServerDb,
   syncTicketsInDb,
+  clearSyncedTicketsInDb,
   saveEvaluationInDb,
   saveCalibrationInDb,
   updateEvaluationInDb,
@@ -18,10 +20,31 @@ import {
 } from './src/serverDb';
 import { INITIAL_USERS } from './src/data/mockData';
 
-dotenv.config();
+dotenv.config({ quiet: true });
+
+function getCliArg(name: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`${name}=`)) return args[i].slice(name.length + 1);
+  }
+  return undefined;
+}
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const cliPort = Number(getCliArg('--port'));
+const envPort = Number(process.env.PORT);
+const nginxPort = Number(process.env.NGINX_PORT);
+const PORT =
+  Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : process.env.NODE_ENV !== 'production'
+      ? Number(process.env.DEFAULT_APP_PORT) ||
+        (Number.isFinite(envPort) && envPort > 0 && envPort !== nginxPort ? envPort : 3000)
+      : Number.isFinite(envPort) && envPort > 0
+        ? envPort
+        : 3000;
+const HOST = getCliArg('--host') || '0.0.0.0';
 
 // Enable CORS for all incoming client connections (different IPs, ports, browsers, tabs)
 app.use((req, res, next) => {
@@ -600,6 +623,19 @@ app.post('/api/data/sync-tickets', (req, res) => {
   }
 });
 
+// 3b. POST Clear Synced Tickets (Hapus Sinkron)
+app.post('/api/data/clear-synced-tickets', (req, res) => {
+  try {
+    const scope = req.body?.scope === 'unsampled_only' ? 'unsampled_only' : 'all_synced';
+    const result = clearSyncedTicketsInDb(scope);
+    broadcastDbUpdate(result.db);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error('Error clear-synced-tickets in server:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal menghapus data sinkronisasi di server' });
+  }
+});
+
 // 4. POST Save Evaluation
 app.post('/api/data/evaluation', (req, res) => {
   try {
@@ -776,9 +812,14 @@ app.post('/api/data/sync-state', (req, res) => {
 
 // Mount Vite in development or serve static in production
 async function startServer() {
+  const server = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -789,9 +830,17 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server SENADA berjalan di http://0.0.0.0:${PORT}`);
+  server.on('error', (err) => {
+    console.error(`Server error on ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`Server SENADA berjalan di http://${HOST}:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Gagal memulai Server SENADA:', err);
+  process.exit(1);
+});

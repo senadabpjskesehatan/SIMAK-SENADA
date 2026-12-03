@@ -227,6 +227,9 @@ interface AppContextType {
     file: File,
     onProgress?: (percent: number, stepText: string) => void
   ) => Promise<{ success: boolean; message: string; count?: number; error?: string }>;
+  clearSyncedData: (
+    scope?: 'unsampled_only' | 'all_synced'
+  ) => Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }>;
 
   // Sampling Evaluations & Workflow
   evaluations: SamplingEvaluation[];
@@ -701,7 +704,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         try {
           if (!docSnap.exists()) return;
           const data = docSnap.data();
-          if (Array.isArray(data?.tickets) && data.tickets.length > 0) {
+          if (data?.mode === 'clear_synced' && data?.totalCount === 0) {
+            setTickets([]);
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify([]));
+          } else if (Array.isArray(data?.tickets) && data.tickets.length > 0) {
             const cleaned = data.tickets.map((t: Ticket) => ({
               ...t,
               kategori: cleanCategory(t.kategori),
@@ -2157,6 +2163,86 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       success: true,
       message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif).`,
       count: merged.totalCount,
+    };
+  };
+
+  const clearSyncedData = async (
+    scope: 'unsampled_only' | 'all_synced' = 'all_synced'
+  ): Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }> => {
+    const previousCount = tickets.length;
+    let nextTickets: Ticket[] = [];
+
+    if (scope === 'unsampled_only') {
+      const evalTicketSet = new Set(
+        evaluations.map((e) => String(e.nomorTiket || '').trim()).filter(Boolean)
+      );
+      nextTickets = tickets.filter(
+        (t) => Boolean(t.sampled) || evalTicketSet.has(String(t.nomorTiket || '').trim())
+      );
+    }
+
+    const deletedCount = Math.max(0, previousCount - nextTickets.length);
+
+    let nextConfig: GoogleSheetConfig;
+    if (nextTickets.length === 0) {
+      nextConfig = {
+        url: '',
+        autoSync: false,
+        totalSyncedRows: 0,
+        status: 'idle',
+      };
+    } else {
+      const dates = nextTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
+      const minDate = dates[0] || '';
+      const maxDate = dates[dates.length - 1] || '';
+      const computedDateRange =
+        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
+      nextConfig = {
+        ...sheetConfig,
+        totalSyncedRows: nextTickets.length,
+        dateRange: computedDateRange,
+      };
+    }
+
+    setTickets(nextTickets);
+    safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(nextTickets));
+    setSheetConfig(nextConfig);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextConfig));
+
+    // Persist to Firestore
+    if (nextTickets.length === 0) {
+      safeSetDoc(doc(db, 'system_data', 'tickets_bundle'), {
+        tickets: [],
+        chunkCount: 0,
+        totalCount: 0,
+        updatedAt: formatJakartaTime(new Date()),
+        mode: 'clear_synced',
+      });
+    } else {
+      await saveTicketsToFirestore(nextTickets, scope);
+    }
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
+
+    let serverMessage: string | undefined;
+    try {
+      const serverRes = await callServerApi('/clear-synced-tickets', 'POST', { scope });
+      if (serverRes && serverRes.success && serverRes.db) {
+        applyServerDb(serverRes.db);
+        serverMessage = serverRes.message;
+      }
+    } catch (srvErr) {
+      console.warn('Server clear-synced notice (offline/Netlify mode):', srvErr);
+    }
+
+    return {
+      success: true,
+      deletedCount,
+      remainingCount: nextTickets.length,
+      message:
+        serverMessage ||
+        (nextTickets.length === 0
+          ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi dan mereset status sinkron.`
+          : `Berhasil menghapus ${deletedCount} tiket yang belum disampling (${nextTickets.length} tiket yang sudah disampling tetap dipertahankan).`),
     };
   };
 
@@ -3703,6 +3789,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         loadSampleSheetData,
         importCSVText,
         importEvaluationsFromExcel,
+        clearSyncedData,
         bulkUsersCreate,
         handleBulkCreate,
         clearAllData,
