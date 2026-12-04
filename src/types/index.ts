@@ -115,6 +115,7 @@ export interface SamplingEvaluation {
   isCalibrated?: boolean;     // Menandakan apakah hasil sampling sudah pernah dikalibrasi (maks 1x)
   calibrationId?: string;
   petugasTeam?: string;       // Kelompok TIM petugas (TIM 1 - TIM 6)
+  rebuttalBaseDate?: string;  // Tanggal acuan batas waktu sanggahan (untuk upload Excel)
   calibratedBy?: {
     id: string;
     name: string;

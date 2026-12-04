@@ -14,6 +14,7 @@ import {
   CalibrationFilterState,
   IndicatorNilaiOption,
   IndicatorNilaiKey,
+  AuditLog,
 } from '../types';
 import {
   INITIAL_USERS,
@@ -3367,6 +3368,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const userMapByName = new Map<string, User>();
       users.forEach((u) => userMapByName.set(u.name.trim().toLowerCase(), u));
       const newUsersToSave: User[] = [];
+      const updatedUsersToSave: User[] = [];
+      const defaultQaUser = users.find((u) => u.role === 'qa');
+      const uploadTodayStr = formatJakartaTime(new Date()).slice(0, 10);
 
       const newEvaluations: SamplingEvaluation[] = [];
       const newTickets: Ticket[] = [];
@@ -3458,7 +3462,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const isiJawaban = readStr(colMap.isiJawaban, 'Jawaban petugas dari upload history.');
         const rating = normalizeRating(getCell(colMap.rating));
         const namaPetugas = readStr(colMap.namaPetugas, 'Petugas Layanan');
-        const qaName = readStr(colMap.qaName, currentUser?.name || 'Quality Assurance');
+        const fallbackQaName =
+          currentUser?.role === 'qa' && currentUser?.name
+            ? currentUser.name
+            : defaultQaUser?.name || currentUser?.name || 'Quality Assurance';
+        const qaName = readStr(colMap.qaName, fallbackQaName);
 
         const inferClosestNilai = (pctVal: number, options: IndicatorNilaiOption[]): IndicatorNilaiKey => {
           const numericOpts = options.filter((o) => o.nilai !== 'N/A');
@@ -3552,25 +3560,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const computedScore = Math.round((weightedSum / totalBobot) * 10) / 10;
 
         const rawNilaiAwal = getCell(colMap.nilaiAwal);
-        const parsedNilaiAwal =
-          rawNilaiAwal !== undefined && rawNilaiAwal !== '' && !isNaN(Number(rawNilaiAwal))
+        const hasExplicitNilaiAwal =
+          rawNilaiAwal !== undefined && rawNilaiAwal !== '' && !isNaN(Number(rawNilaiAwal));
+        const rawNilaiFinal = getCell(colMap.nilaiFinal);
+        const hasExplicitNilaiFinal =
+          rawNilaiFinal !== undefined && rawNilaiFinal !== '' && !isNaN(Number(rawNilaiFinal));
+
+        const parsedNilaiFinal = hasExplicitNilaiFinal
+          ? Number(rawNilaiFinal)
+          : hasExplicitNilaiAwal
             ? Number(rawNilaiAwal)
             : computedScore;
-        const rawNilaiFinal = getCell(colMap.nilaiFinal);
-        const parsedNilaiFinal =
-          rawNilaiFinal !== undefined && rawNilaiFinal !== '' && !isNaN(Number(rawNilaiFinal))
-            ? Number(rawNilaiFinal)
-            : indicatorColMap.size > 0
-              ? computedScore
-              : parsedNilaiAwal;
+        const parsedNilaiAwal = hasExplicitNilaiAwal
+          ? Number(rawNilaiAwal)
+          : indicatorColMap.size > 0
+            ? computedScore
+            : parsedNilaiFinal;
 
         const nilaiAwal = parsedNilaiAwal;
         const nilaiFinal = parsedNilaiFinal;
 
         const rawTimPetugas = readStr(colMap.petugasTeam);
+        const normalizedNamaPetugasKey = namaPetugas.trim().toLowerCase();
+        const normalizedQaKey = qaName.trim().toLowerCase();
 
         // Pastikan namaPetugas terdata di user list & server Firestore
-        let petugasObj = userMapByName.get(namaPetugas.toLowerCase());
+        let petugasObj = userMapByName.get(normalizedNamaPetugasKey);
         if (!petugasObj && namaPetugas.trim() !== '') {
           const generatedId = `USR-P-${Date.now().toString().slice(-4)}-${r}`;
           const cleanUser = namaPetugas.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 15) || `petugas${r}`;
@@ -3585,12 +3600,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             password: 'kualitas99',
             division: 'Unit Layanan Informasi',
           };
-          userMapByName.set(namaPetugas.toLowerCase(), petugasObj);
+          userMapByName.set(normalizedNamaPetugasKey, petugasObj);
           newUsersToSave.push(petugasObj);
+        } else if (
+          petugasObj &&
+          !formatTeamLabel(petugasObj.team) &&
+          rawTimPetugas &&
+          rawTimPetugas !== '-'
+        ) {
+          const resolvedTeam = formatTeamLabel(rawTimPetugas);
+          if (resolvedTeam) {
+            petugasObj = { ...petugasObj, team: resolvedTeam };
+            userMapByName.set(normalizedNamaPetugasKey, petugasObj);
+            updatedUsersToSave.push(petugasObj);
+          }
         }
 
         // Pastikan qaName terdata di user list & server Firestore
-        let qaObj = userMapByName.get(qaName.toLowerCase());
+        let qaObj = userMapByName.get(normalizedQaKey);
         if (!qaObj && qaName.trim() !== '') {
           const generatedQaId = `USR-QA-${Date.now().toString().slice(-4)}-${r}`;
           const cleanQa = qaName.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 15) || `qa${r}`;
@@ -3605,7 +3632,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             password: 'kualitas99',
             division: 'Unit Penjaminan Mutu Layanan',
           };
-          userMapByName.set(qaName.toLowerCase(), qaObj);
+          userMapByName.set(normalizedQaKey, qaObj);
           newUsersToSave.push(qaObj);
         }
 
@@ -3671,6 +3698,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             }
           : undefined;
 
+        // Default status for uploaded Excel History & Nilai tickets is MENUNGGU_REVIEW_PETUGAS
+        // so Petugas can review & submit sanggahan via the existing workflow and Team Leader can monitor per team.
         const resolvedStatus: SamplingEvaluation['status'] =
           rawStatus === 'KEPUTUSAN_AKHIR' ||
           rawStatus === 'PROSES_SANGGAHAN' ||
@@ -3681,16 +3710,64 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               ? 'KEPUTUSAN_AKHIR'
               : sanggahanData
                 ? 'PROSES_SANGGAHAN'
-                : 'SELESAI_DITERIMA';
+                : 'MENUNGGU_REVIEW_PETUGAS';
+
+        const petugasDisplayName = petugasObj?.name || namaPetugas;
+        const qaDisplayName = qaObj?.name || qaName;
+
+        const historyLogs: AuditLog[] = [
+          {
+            timestamp: `${tanggalSampling} 09:00:00`,
+            actor: qaDisplayName,
+            role: 'Quality Assurance',
+            action:
+              resolvedStatus === 'MENUNGGU_REVIEW_PETUGAS'
+                ? 'Import data history & nilai via Excel (Dibuka untuk Sanggahan)'
+                : 'Import data history dan nilai akhir via Excel',
+            note:
+              resolvedStatus === 'MENUNGGU_REVIEW_PETUGAS'
+                ? `Catatan QA (${qaDisplayName}): ${catatan}. Nilai Awal: ${nilaiAwal}. Diteruskan ke akun Petugas (${petugasDisplayName}) untuk sanggahan dan terpantau pada akun Team Leader (${petugasTeam}).`
+                : `Catatan QA (${qaDisplayName}): ${catatan}. Nilai Final: ${nilaiFinal}. Tercatat resmi pada akun Petugas (${petugasDisplayName}) dan Team Leader (${petugasTeam}).`,
+          },
+        ];
+
+        if (sanggahanData) {
+          historyLogs.push({
+            timestamp: `${tanggalSampling} 09:30:00`,
+            actor: petugasDisplayName,
+            role: 'Petugas',
+            action: 'Mengajukan sanggahan penilaian mutu',
+            note: `Alasan: "${sanggahanData.alasanSanggahan}". Diteruskan kembali ke QA Penilai (${qaDisplayName}).`,
+          });
+        }
+
+        if (keputusanAkhirData) {
+          historyLogs.push({
+            timestamp: `${tanggalSampling} 10:00:00`,
+            actor: qaDisplayName,
+            role: 'Quality Assurance',
+            action: `Keputusan akhir sanggahan: ${keputusanAkhirData.statusPutusan.replace('_', ' ')}`,
+            note: `Nilai akhir resmi: ${keputusanAkhirData.nilaiAkhir}. Catatan QA: "${keputusanAkhirData.catatanPutusanQA}". Nilai masuk ke Petugas (${petugasDisplayName}) dan Team Leader (${petugasTeam}).`,
+          });
+        } else if (resolvedStatus === 'SELESAI_DITERIMA') {
+          historyLogs.push({
+            timestamp: `${tanggalSampling} 10:00:00`,
+            actor: petugasDisplayName,
+            role: 'Petugas',
+            action: 'Menerima dan menyetujui hasil sampling',
+            note: `Petugas (${petugasDisplayName}) menyetujui hasil nilai akhir ${nilaiFinal}.`,
+          });
+        }
 
         const newEval: SamplingEvaluation = {
           id: samplingId,
           nomorTiket,
           ticket,
           qaId: qaObj?.id || 'qa-imported',
-          qaName: qaObj?.name || qaName,
+          qaName: qaDisplayName,
           petugasTeam,
           tanggalSampling,
+          ...(resolvedStatus === 'MENUNGGU_REVIEW_PETUGAS' ? { rebuttalBaseDate: uploadTodayStr } : {}),
           scores,
           nilaiAwal,
           catatanAwalQA: catatan,
@@ -3699,22 +3776,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ...(keputusanAkhirData ? { keputusanAkhir: keputusanAkhirData } : {}),
           nilaiFinal,
           isCalibrated: false,
-          history: [
-            {
-              timestamp: `${tanggalSampling} 09:00:00`,
-              actor: qaObj?.name || qaName,
-              role: 'Quality Assurance',
-              action: 'Import data history dan nilai akhir via Excel',
-              note: `Catatan QA (${qaObj?.name || qaName}): ${catatan}. Nilai Final: ${nilaiFinal}. Tercatat resmi pada akun Petugas (${petugasObj?.name || namaPetugas}) dan Team Leader (${petugasTeam}).`,
-            },
-            {
-              timestamp: `${tanggalSampling} 10:00:00`,
-              actor: petugasObj?.name || namaPetugas,
-              role: 'Petugas',
-              action: 'Menerima dan menyetujui hasil sampling',
-              note: `Petugas (${petugasObj?.name || namaPetugas}) menyetujui hasil nilai akhir ${nilaiFinal}.`,
-            },
-          ],
+          history: historyLogs,
         };
 
         newEvaluations.push(newEval);
@@ -3732,6 +3794,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         newEvaluations.map((ne) => ne.nomorTiket.trim().toLowerCase()).filter(Boolean)
       );
       const importedIdSet = new Set(newEvaluations.map((ne) => ne.id));
+      const replacedEvaluations = evaluations.filter(
+        (e) =>
+          !importedIdSet.has(e.id) &&
+          importedTicketSet.has(String(e.nomorTiket || '').trim().toLowerCase())
+      );
       const updatedEvals = [
         ...newEvaluations,
         ...evaluations.filter(
@@ -3745,7 +3812,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       newTickets.forEach((t) => ticketMap.set(t.nomorTiket, t));
       const allUpdatedTickets = Array.from(ticketMap.values());
 
-      const allUpdatedUsers = newUsersToSave.length > 0 ? [...users, ...newUsersToSave] : users;
+      const updatedUserById = new Map(updatedUsersToSave.map((u) => [u.id, u]));
+      const mergedExistingUsers = users.map((u) => updatedUserById.get(u.id) || u);
+      const allUpdatedUsers = newUsersToSave.length > 0 ? [...mergedExistingUsers, ...newUsersToSave] : mergedExistingUsers;
+      const usersToPersistFirestore = [...newUsersToSave, ...updatedUsersToSave];
 
       const now = formatJakartaTime(new Date());
       const syncRevision = Date.now();
@@ -3782,7 +3852,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-      if (newUsersToSave.length > 0) {
+      if (usersToPersistFirestore.length > 0) {
         setUsers(allUpdatedUsers);
         safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(allUpdatedUsers));
       }
@@ -3794,7 +3864,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             evaluations: updatedEvals,
             tickets: allUpdatedTickets,
             sheetConfig: newConfig,
-            ...(newUsersToSave.length > 0 ? { users: allUpdatedUsers } : {}),
+            ...(usersToPersistFirestore.length > 0 ? { users: allUpdatedUsers } : {}),
           },
         });
       } catch (srvErr) {
@@ -3803,17 +3873,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       onProgress?.(95, 'Menyimpan data ke server Firebase Firestore...');
 
-      // 3. Persist evaluations, tickets, new users, and config to Firestore
+      // 3. Persist evaluations, tickets, new/updated users, and config to Firestore
       try {
         lastFirebaseRevisionRef.current = syncRevision;
         hasFirebaseTicketsHydratedRef.current = true;
-        if (!firestoreQuotaExceededGlobal && newUsersToSave.length > 0) {
-          const userBatchItems = newUsersToSave.map((u) => ({
+        if (!firestoreQuotaExceededGlobal && usersToPersistFirestore.length > 0) {
+          const userBatchItems = usersToPersistFirestore.map((u) => ({
             path: 'users',
             id: u.id,
             data: u,
           }));
           await batchSetDocs(userBatchItems);
+        }
+        if (!firestoreQuotaExceededGlobal && replacedEvaluations.length > 0) {
+          await Promise.all(
+            replacedEvaluations.map((oldEv) =>
+              deleteDoc(doc(db, 'evaluations', toSafeDocId(oldEv.id))).catch((delErr) =>
+                handleFirestoreError(delErr, 'delete', `evaluations/${oldEv.id}`)
+              )
+            )
+          );
         }
         if (!firestoreQuotaExceededGlobal && newEvaluations.length > 0) {
           const evalBatchItems = newEvaluations.map((ev) => ({
@@ -3829,11 +3908,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         console.warn('Firestore sync deferred during Excel import:', fsErr);
       }
 
+      const rebuttableCount = newEvaluations.filter(
+        (ev) => ev.status === 'MENUNGGU_REVIEW_PETUGAS'
+      ).length;
+
       onProgress?.(100, `Berhasil mengimpor ${newEvaluations.length} data.`);
 
       return {
         success: true,
-        message: `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel ke server Firebase.`,
+        message:
+          rebuttableCount > 0
+            ? `Berhasil mengimpor ${newEvaluations.length} data dari Excel ke server Firebase. ${rebuttableCount} tiket diteruskan ke Inbox masing-masing Petugas untuk dilakukan sanggahan serta terbaca oleh Team Leader sesuai pembagian tim.`
+            : `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel ke server Firebase.`,
         count: newEvaluations.length,
       };
     } catch (err: any) {
@@ -3845,92 +3931,116 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Petugas Action: Accept Score
   const submitPetugasAcceptance = (evaluationId: string) => {
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    setEvaluations((prev) =>
-      prev.map((item) => {
-        if (item.id === evaluationId) {
-          const updatedItem = {
-            ...item,
-            status: 'SELESAI_DITERIMA' as const,
-            history: [
-              ...item.history,
-              {
-                timestamp: nowStr,
-                actor: currentUser?.name || '',
-                role: 'Petugas' as const,
-                action: 'Menerima dan menyetujui hasil sampling',
-                note: `Petugas menyetujui nilai akhir ${item.nilaiFinal} tanpa sanggahan. Tercatat ke Team Leader (${item.petugasTeam || 'TIM'}).`,
-              },
-            ],
-          };
-          callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
-          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
-          return updatedItem;
-        }
-        return item;
-      })
-    );
+    const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
+    const existingItem = sourceList.find((item) => item.id === evaluationId);
+    if (!existingItem) return;
+    const updatedTarget: SamplingEvaluation = {
+      ...existingItem,
+      status: 'SELESAI_DITERIMA',
+      history: [
+        ...existingItem.history,
+        {
+          timestamp: nowStr,
+          actor: currentUser?.name || '',
+          role: 'Petugas',
+          action: 'Menerima dan menyetujui hasil sampling',
+          note: `Petugas menyetujui nilai akhir ${existingItem.nilaiFinal} tanpa sanggahan. Tercatat ke Team Leader (${existingItem.petugasTeam || 'TIM'}).`,
+        },
+      ],
+    };
+    const nextEvals = sourceList.map((item) => (item.id === evaluationId ? updatedTarget : item));
+    latestEvaluationsRef.current = nextEvals;
+    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
+    setEvaluations(nextEvals);
+    const evalSyncRev = Date.now();
+    lastFirebaseRevisionRef.current = evalSyncRev;
+    const updatedCfg: GoogleSheetConfig = {
+      ...latestSheetConfigRef.current,
+      syncRevision: evalSyncRev,
+    };
+    latestSheetConfigRef.current = updatedCfg;
+    setSheetConfig(updatedCfg);
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
   // Petugas Action: Submit Rebuttal
   const submitPetugasSanggahan = (evaluationId: string, sanggahan: SanggahanData) => {
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    setEvaluations((prev) =>
-      prev.map((item) => {
-        if (item.id === evaluationId) {
-          const updatedItem = {
-            ...item,
-            status: 'PROSES_SANGGAHAN' as const,
-            sanggahan,
-            history: [
-              ...item.history,
-              {
-                timestamp: nowStr,
-                actor: currentUser?.name || '',
-                role: 'Petugas' as const,
-                action: 'Mengajukan sanggahan penilaian mutu',
-                note: `Alasan: "${sanggahan.alasanSanggahan}". Usulan nilai: ${sanggahan.usulanNilai || '-'}. Diteruskan kembali ke QA Penilai (${item.qaName}).`,
-              },
-            ],
-          };
-          callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
-          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
-          return updatedItem;
-        }
-        return item;
-      })
-    );
+    const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
+    const existingItem = sourceList.find((item) => item.id === evaluationId);
+    if (!existingItem) return;
+    const updatedTarget: SamplingEvaluation = {
+      ...existingItem,
+      status: 'PROSES_SANGGAHAN',
+      sanggahan,
+      history: [
+        ...existingItem.history,
+        {
+          timestamp: nowStr,
+          actor: currentUser?.name || '',
+          role: 'Petugas',
+          action: 'Mengajukan sanggahan penilaian mutu',
+          note: `Alasan: "${sanggahan.alasanSanggahan}". Usulan nilai: ${sanggahan.usulanNilai || '-'}. Diteruskan kembali ke QA Penilai (${existingItem.qaName}).`,
+        },
+      ],
+    };
+    const nextEvals = sourceList.map((item) => (item.id === evaluationId ? updatedTarget : item));
+    latestEvaluationsRef.current = nextEvals;
+    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
+    setEvaluations(nextEvals);
+    const evalSyncRev = Date.now();
+    lastFirebaseRevisionRef.current = evalSyncRev;
+    const updatedCfg: GoogleSheetConfig = {
+      ...latestSheetConfigRef.current,
+      syncRevision: evalSyncRev,
+    };
+    latestSheetConfigRef.current = updatedCfg;
+    setSheetConfig(updatedCfg);
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
   // QA Action: Final Decision
   const submitQaKeputusanAkhir = (evaluationId: string, keputusan: KeputusanAkhirData) => {
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    setEvaluations((prev) =>
-      prev.map((item) => {
-        if (item.id === evaluationId) {
-          const updatedItem = {
-            ...item,
-            status: 'KEPUTUSAN_AKHIR' as const,
-            keputusanAkhir: keputusan,
-            nilaiFinal: keputusan.nilaiAkhir,
-            scores: keputusan.finalScores.length > 0 ? keputusan.finalScores : item.scores,
-            history: [
-              ...item.history,
-              {
-                timestamp: nowStr,
-                actor: currentUser?.name || '',
-                role: 'Quality Assurance' as const,
-                action: `Keputusan akhir sanggahan: ${keputusan.statusPutusan.replace('_', ' ')}`,
-                note: `Nilai akhir resmi: ${keputusan.nilaiAkhir}. Catatan QA: "${keputusan.catatanPutusanQA}". Nilai masuk ke Petugas (${item.ticket.namaPetugas}) dan Team Leader (${item.petugasTeam || 'TIM'}).`,
-              },
-            ],
-          };
-          callServerApi('/update-evaluation', 'POST', { evaluationId: updatedItem.id, updates: updatedItem });
-          safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedItem.id)), updatedItem);
-          return updatedItem;
-        }
-        return item;
-      })
-    );
+    const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
+    const existingItem = sourceList.find((item) => item.id === evaluationId);
+    if (!existingItem) return;
+    const updatedTarget: SamplingEvaluation = {
+      ...existingItem,
+      status: 'KEPUTUSAN_AKHIR',
+      keputusanAkhir: keputusan,
+      nilaiFinal: keputusan.nilaiAkhir,
+      scores: keputusan.finalScores.length > 0 ? keputusan.finalScores : existingItem.scores,
+      history: [
+        ...existingItem.history,
+        {
+          timestamp: nowStr,
+          actor: currentUser?.name || '',
+          role: 'Quality Assurance',
+          action: `Keputusan akhir sanggahan: ${keputusan.statusPutusan.replace('_', ' ')}`,
+          note: `Nilai akhir resmi: ${keputusan.nilaiAkhir}. Catatan QA: "${keputusan.catatanPutusanQA}". Nilai masuk ke Petugas (${existingItem.ticket.namaPetugas}) dan Team Leader (${existingItem.petugasTeam || 'TIM'}).`,
+        },
+      ],
+    };
+    const nextEvals = sourceList.map((item) => (item.id === evaluationId ? updatedTarget : item));
+    latestEvaluationsRef.current = nextEvals;
+    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
+    setEvaluations(nextEvals);
+    const evalSyncRev = Date.now();
+    lastFirebaseRevisionRef.current = evalSyncRev;
+    const updatedCfg: GoogleSheetConfig = {
+      ...latestSheetConfigRef.current,
+      syncRevision: evalSyncRev,
+    };
+    latestSheetConfigRef.current = updatedCfg;
+    setSheetConfig(updatedCfg);
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
   // CALIBRATION MODULE HANDLERS (Admin & Pusat)
@@ -4093,7 +4203,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return evaluations.filter((e) => {
       if (e.status !== 'PROSES_SANGGAHAN') return false;
       if (currentUser.role === 'qa') {
-        return e.qaId === currentUser.id || e.qaName.toLowerCase() === currentUser.name.toLowerCase();
+        return (
+          e.qaId === currentUser.id ||
+          e.qaName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()
+        );
       }
       return true;
     }).length;

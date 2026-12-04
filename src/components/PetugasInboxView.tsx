@@ -142,8 +142,9 @@ export const PetugasInboxView: React.FC = () => {
   }, [relevantEvaluations, activeSubTab, agentFilter, searchQuery]);
 
   const handleOpenSanggahanModal = (item: SamplingEvaluation) => {
-    if (isRebuttalDeadlinePassed(item.tanggalSampling)) {
-      alert(`Batas waktu pengajuan sanggahan resmi (maksimal tanggal 15 bulan berikutnya: ${getDeadlineText(item.tanggalSampling)}) telah berakhir.`);
+    const deadlineRef = item.rebuttalBaseDate || item.tanggalSampling;
+    if (isRebuttalDeadlinePassed(deadlineRef)) {
+      alert(`Batas waktu pengajuan sanggahan resmi (maksimal tanggal 15 bulan berikutnya: ${getDeadlineText(deadlineRef)}) telah berakhir.`);
       return;
     }
     setSanggahanTarget(item);
@@ -155,7 +156,8 @@ export const PetugasInboxView: React.FC = () => {
     e.preventDefault();
     if (!sanggahanTarget) return;
 
-    if (isRebuttalDeadlinePassed(sanggahanTarget.tanggalSampling)) {
+    const deadlineRef = sanggahanTarget.rebuttalBaseDate || sanggahanTarget.tanggalSampling;
+    if (isRebuttalDeadlinePassed(deadlineRef)) {
       setFormError('Batas waktu sanggahan resmi telah terlewati.');
       return;
     }
@@ -349,8 +351,9 @@ export const PetugasInboxView: React.FC = () => {
             const isPending = item.status === 'MENUNGGU_REVIEW_PETUGAS';
             const isRebuttal = item.status === 'PROSES_SANGGAHAN';
             const isCompleted = item.status === 'KEPUTUSAN_AKHIR' || item.status === 'SELESAI_DITERIMA';
-            const deadlinePassed = isRebuttalDeadlinePassed(item.tanggalSampling);
-            const deadlineStr = getDeadlineText(item.tanggalSampling);
+            const deadlineRef = item.rebuttalBaseDate || item.tanggalSampling;
+            const deadlinePassed = isRebuttalDeadlinePassed(deadlineRef);
+            const deadlineStr = getDeadlineText(deadlineRef);
 
             return (
               <div
