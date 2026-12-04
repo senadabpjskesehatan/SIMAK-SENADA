@@ -241,6 +241,7 @@ export function syncTicketsInDb(
     totalSyncedRows: finalTickets.length,
     lastSyncedAt: formatJakartaTime(new Date()),
     status: 'success',
+    syncRevision: Date.now(),
   };
 
   saveServerDb(db);
@@ -280,7 +281,8 @@ export function clearSyncedTicketsInDb(
         url: '',
         autoSync: false,
         totalSyncedRows: 0,
-        status: 'idle',
+        status: 'cleared',
+        syncRevision: Date.now(),
       };
     } else {
       const dates = remaining.map((t) => t.tanggalTiket).filter(Boolean).sort();
@@ -292,6 +294,8 @@ export function clearSyncedTicketsInDb(
         ...db.sheetConfig,
         totalSyncedRows: remaining.length,
         dateRange,
+        status: 'cleared',
+        syncRevision: Date.now(),
       };
     }
 
@@ -312,7 +316,8 @@ export function clearSyncedTicketsInDb(
     url: '',
     autoSync: false,
     totalSyncedRows: 0,
-    status: 'idle',
+    status: 'cleared',
+    syncRevision: Date.now(),
   };
   saveServerDb(db);
 

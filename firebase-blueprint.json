@@ -37,6 +37,51 @@
       },
       "required": ["nomorTiket", "tanggalTiket", "kategori", "namaPetugas"]
     },
+    "TicketDataset": {
+      "title": "TicketDataset",
+      "description": "Synchronized tickets dataset manifest or inline payload",
+      "type": "object",
+      "properties": {
+        "tickets": { "type": "array" },
+        "chunked": { "type": "boolean" },
+        "chunkBatchId": { "type": "string" },
+        "chunkCount": { "type": "number" },
+        "totalCount": { "type": "number" },
+        "cleared": { "type": "boolean" },
+        "syncRevision": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "TicketChunk": {
+      "title": "TicketChunk",
+      "description": "Chunk of synchronized tickets for large Google Sheet datasets",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string" },
+        "index": { "type": "number" },
+        "tickets": { "type": "array" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["batchId", "index", "tickets"]
+    },
+    "SheetConfig": {
+      "title": "SheetConfig",
+      "description": "Google Sheet synchronization status and metadata",
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "lastSyncedAt": { "type": "string" },
+        "autoSync": { "type": "boolean" },
+        "totalSyncedRows": { "type": "number" },
+        "totalEvaluations": { "type": "number" },
+        "totalCalibrations": { "type": "number" },
+        "status": { "type": "string" },
+        "dateRange": { "type": "string" },
+        "syncMode": { "type": "string" },
+        "syncRevision": { "type": "number" },
+        "syncedBy": { "type": "string" }
+      }
+    },
     "Indicator": {
       "title": "Indicator",
       "description": "Sampling indicator",
@@ -80,7 +125,15 @@
     },
     "/tickets/{ticketId}": {
       "schema": { "$ref": "#/entities/Ticket" },
-      "description": "Tickets and their current state"
+      "description": "Legacy individual ticket documents"
+    },
+    "/tickets_data/{docId}": {
+      "schema": { "$ref": "#/entities/TicketDataset" },
+      "description": "Synchronized ticket dataset manifest and inline ticket list"
+    },
+    "/ticket_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TicketChunk" },
+      "description": "Chunked ticket payloads for large synchronized datasets"
     },
     "/evaluations/{evalId}": {
       "schema": { "$ref": "#/entities/Evaluation" },
@@ -93,6 +146,10 @@
     "/calibrations/{calId}": {
       "schema": { "$ref": "#/entities/Calibration" },
       "description": "Calibration records"
+    },
+    "/config/{configId}": {
+      "schema": { "$ref": "#/entities/SheetConfig" },
+      "description": "Google Sheet and system synchronization configuration"
     }
   }
 }

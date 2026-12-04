@@ -1,7 +1,7 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     match /users/{userId} {
       allow read, write: if true;
     }
@@ -10,10 +10,18 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /tickets_data/{docId} {
+      allow read, write: if true;
+    }
+
+    match /ticket_chunks/{chunkId} {
+      allow read, write: if true;
+    }
+
     match /evaluations/{evalId} {
       allow read, write: if true;
     }
-    
+
     match /indicators/{indId} {
       allow read, write: if true;
     }
@@ -25,7 +33,11 @@ service cloud.firestore {
     match /config/{configId} {
       allow read, write: if true;
     }
-    
+
+    match /test/{docId} {
+      allow read, write: if true;
+    }
+
     match /{document=**} {
       allow read, write: if true;
     }

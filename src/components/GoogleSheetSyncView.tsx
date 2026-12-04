@@ -23,8 +23,6 @@ import {
   Upload,
   Trash2,
   AlertTriangle,
-  Cloud,
-  Globe,
 } from 'lucide-react';
 import { generateSampleGoogleSheetCSV, cleanCategory } from '../utils/csvParser';
 import { formatJakartaTime } from '../utils/dateUtils';
@@ -37,11 +35,7 @@ export const GoogleSheetSyncView: React.FC = () => {
     importExcelFile,
     loadSampleSheetData,
     clearSyncedData,
-    syncFirebaseCloudData,
-    isFirebaseSyncing,
     tickets,
-    evaluations,
-    calibrations,
     setActiveTab,
   } = useApp();
 
@@ -72,6 +66,7 @@ export const GoogleSheetSyncView: React.FC = () => {
     message: string;
     count?: number;
     source?: string;
+    actionType?: 'sync' | 'delete';
   } | null>(null);
 
   // Detail Modal inspection
@@ -195,32 +190,39 @@ export const GoogleSheetSyncView: React.FC = () => {
     try {
       const effectiveScope = statistics.sampledCount > 0 ? deleteSyncScope : 'all_synced';
       const result = await clearSyncedData(effectiveScope);
-      if (result.remainingCount === 0) {
-        setInputUrl('');
+      if (result.success) {
+        if (result.remainingCount === 0) {
+          setInputUrl('');
+        }
+        setSyncStatus({
+          success: true,
+          actionType: 'delete',
+          message: result.message || 'Data sinkronisasi berhasil dihapus.',
+          count: result.remainingCount,
+          source: 'Hapus Data Sinkron',
+        });
+      } else {
+        setSyncStatus({
+          success: false,
+          actionType: 'delete',
+          message: result.message || 'Gagal menghapus data sinkronisasi.',
+          count: result.remainingCount,
+          source: 'Hapus Data Sinkron',
+        });
       }
+      setCurrentPage(1);
+      setShowDeleteSyncModal(false);
+    } catch (err: any) {
       setSyncStatus({
-        success: true,
-        message: result.message,
-        count: result.remainingCount,
+        success: false,
+        actionType: 'delete',
+        message: err?.message || 'Terjadi kendala saat menghapus data sinkronisasi.',
         source: 'Hapus Data Sinkron',
       });
-      setCurrentPage(1);
       setShowDeleteSyncModal(false);
     } finally {
       setIsDeletingSync(false);
     }
-  };
-
-  const handleRefreshCrossDevice = async () => {
-    setSyncStatus(null);
-    const res = await syncFirebaseCloudData();
-    setSyncStatus({
-      success: res.success,
-      message: res.message,
-      count: res.count,
-      source: 'Server Cloud Firebase (Firestore)',
-    });
-    setCurrentPage(1);
   };
 
   // Quick statistics calculated from active tickets
@@ -519,6 +521,134 @@ export const GoogleSheetSyncView: React.FC = () => {
             </div>
           </div>
 
+          {/* PROGRESS LOADING COMPONENT (User Request: "Buatkan progres loading") */}
+          {isSyncing && (
+            <div className="p-5 bg-gradient-to-br from-emerald-50/90 via-teal-50/80 to-white rounded-2xl border border-emerald-200 shadow-sm space-y-4 animate-in fade-in duration-300">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-700 text-white flex items-center justify-center shadow-xs">
+                    <RefreshCw className="w-5 h-5 animate-spin" />
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-bold text-emerald-950 uppercase tracking-wider">
+                      Sedang Memproses Sinkronisasi Google Sheet...
+                    </h4>
+                    <p className="text-xs font-medium text-emerald-800 mt-0.5">
+                      {syncStepText || 'Menghubungkan ke sumber data...'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="text-right">
+                  <span className="text-lg font-black text-emerald-800 tabular-nums">
+                    {syncProgress}%
+                  </span>
+                  <p className="text-[10px] text-emerald-600 font-semibold">Progres Berjalan</p>
+                </div>
+              </div>
+
+              {/* Animated Progress Bar */}
+              <div className="w-full bg-emerald-100/70 h-2.5 rounded-full overflow-hidden p-0.5">
+                <div
+                  className="bg-gradient-to-r from-teal-600 via-emerald-600 to-teal-500 h-full rounded-full transition-all duration-300 ease-out shadow-xs"
+                  style={{ width: `${Math.min(100, Math.max(5, syncProgress))}%` }}
+                />
+              </div>
+
+              {/* 4-Step Checklist Indicators */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                {progressSteps.map((step) => {
+                  const isPassed = syncProgress >= step.minPercent;
+                  const isCurrent = syncProgress < step.minPercent && (step.id === 1 || syncProgress >= progressSteps[step.id - 2]?.minPercent);
+                  return (
+                    <div
+                      key={step.id}
+                      className={`p-2 rounded-xl border text-[11px] flex items-center gap-2 transition ${
+                        isPassed
+                          ? 'bg-white border-emerald-300 text-emerald-900 shadow-2xs font-bold'
+                          : isCurrent
+                          ? 'bg-white/80 border-teal-400 text-teal-800 animate-pulse font-semibold'
+                          : 'bg-emerald-50/50 border-emerald-100 text-emerald-600/70'
+                      }`}
+                    >
+                      <div
+                        className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 font-bold ${
+                          isPassed
+                            ? 'bg-emerald-600 text-white'
+                            : isCurrent
+                            ? 'bg-teal-600 text-white'
+                            : 'bg-emerald-200 text-emerald-700'
+                        }`}
+                      >
+                        {isPassed ? <Check className="w-2.5 h-2.5 stroke-[3]" /> : step.id}
+                      </div>
+                      <span className="truncate">{step.label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Sync / Delete Status Feedback Banner (Success or Error) */}
+          {syncStatus && !isSyncing && (
+            <div
+              className={`p-4 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in duration-200 ${
+                syncStatus.success
+                  ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50/90 border-rose-200 text-rose-900'
+              }`}
+            >
+              <div className="flex items-start gap-3">
+                {syncStatus.success ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <span className="font-bold text-sm block">
+                    {syncStatus.actionType === 'delete'
+                      ? syncStatus.success
+                        ? 'Penghapusan Data Berhasil!'
+                        : 'Gagal Menghapus Data'
+                      : syncStatus.success
+                      ? 'Sinkronisasi Berhasil!'
+                      : 'Kendala Sinkronisasi Data'}
+                  </span>
+                  <p className="mt-0.5 leading-relaxed text-slate-700">
+                    {syncStatus.message}
+                  </p>
+                  {syncStatus.source && (
+                    <span className="inline-block mt-1 text-[11px] font-semibold text-slate-500 bg-white/70 px-2 py-0.5 rounded-md border border-slate-200/60">
+                      Sumber: {syncStatus.source}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+                {syncStatus.success && syncStatus.actionType !== 'delete' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('sampling')}
+                    className="px-3.5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    Mulai Sampling Sekarang
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSyncStatus(null)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/70 transition cursor-pointer"
+                  title="Tutup notifikasi"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Direct Excel File Upload Option */}
           <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
             <div className="flex items-center gap-2.5">
@@ -598,208 +728,6 @@ export const GoogleSheetSyncView: React.FC = () => {
             </p>
           </div>
         </form>
-
-        {/* PROGRESS LOADING COMPONENT (User Request: "Buatkan progres loading") */}
-        {isSyncing && (
-          <div className="p-5 bg-gradient-to-br from-emerald-50/90 via-teal-50/80 to-white rounded-2xl border border-emerald-200 shadow-sm space-y-4 animate-in fade-in duration-300">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-emerald-700 text-white flex items-center justify-center shadow-xs">
-                  <RefreshCw className="w-5 h-5 animate-spin" />
-                </div>
-                <div>
-                  <h4 className="text-xs font-bold text-emerald-950 uppercase tracking-wider">
-                    Sedang Memproses Sinkronisasi Google Sheet...
-                  </h4>
-                  <p className="text-xs font-medium text-emerald-800 mt-0.5">
-                    {syncStepText || 'Menghubungkan ke sumber data...'}
-                  </p>
-                </div>
-              </div>
-
-              <div className="text-right">
-                <span className="text-lg font-black text-emerald-800 tabular-nums">
-                  {syncProgress}%
-                </span>
-                <p className="text-[10px] text-emerald-600 font-semibold">Progres Berjalan</p>
-              </div>
-            </div>
-
-            {/* Animated Progress Bar */}
-            <div className="w-full bg-emerald-100/70 h-2.5 rounded-full overflow-hidden p-0.5">
-              <div
-                className="bg-gradient-to-r from-teal-600 via-emerald-600 to-teal-500 h-full rounded-full transition-all duration-300 ease-out shadow-xs"
-                style={{ width: `${Math.min(100, Math.max(5, syncProgress))}%` }}
-              />
-            </div>
-
-            {/* 4-Step Checklist Indicators */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-              {progressSteps.map((step) => {
-                const isPassed = syncProgress >= step.minPercent;
-                const isCurrent = syncProgress < step.minPercent && (step.id === 1 || syncProgress >= progressSteps[step.id - 2]?.minPercent);
-                return (
-                  <div
-                    key={step.id}
-                    className={`p-2 rounded-xl border text-[11px] flex items-center gap-2 transition ${
-                      isPassed
-                        ? 'bg-white border-emerald-300 text-emerald-900 shadow-2xs font-bold'
-                        : isCurrent
-                        ? 'bg-white/80 border-teal-400 text-teal-800 animate-pulse font-semibold'
-                        : 'bg-emerald-50/50 border-emerald-100 text-emerald-600/70'
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 font-bold ${
-                        isPassed
-                          ? 'bg-emerald-600 text-white'
-                          : isCurrent
-                          ? 'bg-teal-600 text-white'
-                          : 'bg-emerald-200 text-emerald-700'
-                      }`}
-                    >
-                      {isPassed ? <Check className="w-2.5 h-2.5 stroke-[3]" /> : step.id}
-                    </div>
-                    <span className="truncate">{step.label}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Sync Status Feedback Banner (Success or Error) */}
-        {syncStatus && !isSyncing && (
-          <div
-            className={`p-4 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in duration-200 ${
-              syncStatus.success
-                ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
-                : 'bg-rose-50/90 border-rose-200 text-rose-900'
-            }`}
-          >
-            <div className="flex items-start gap-3">
-              {syncStatus.success ? (
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-              )}
-              <div>
-                <span className="font-bold text-sm block">
-                  {syncStatus.success ? 'Sinkronisasi Berhasil!' : 'Kendala Sinkronisasi Data'}
-                </span>
-                <p className="mt-0.5 leading-relaxed text-slate-700">
-                  {syncStatus.message}
-                </p>
-                {syncStatus.source && (
-                  <span className="inline-block mt-1 text-[11px] font-semibold text-slate-500 bg-white/70 px-2 py-0.5 rounded-md border border-slate-200/60">
-                    Sumber: {syncStatus.source}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {syncStatus.success && (
-              <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('sampling')}
-                  className="px-3.5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 transition cursor-pointer"
-                >
-                  Mulai Sampling Sekarang
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Cross-Device & Cross-IP Cloud Sync via Firebase Firestore */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-2xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start gap-3.5">
-            <span className="p-2.5 rounded-xl bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-xs shrink-0">
-              <Cloud className="w-5 h-5" />
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-bold text-slate-900">
-                  Server Cloud Firebase (Firestore Real-Time Lintas Perangkat &amp; IP)
-                </h3>
-                <span className="px-2.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300 flex items-center gap-1.5 shadow-2xs">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                  Terhubung ke Firebase
-                </span>
-                <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-50 text-blue-700 rounded-full border border-blue-200 flex items-center gap-1">
-                  <Globe className="w-3 h-3 text-blue-600" />
-                  Akses Publik &amp; Lintas IP Aktif
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-1 max-w-2xl leading-relaxed">
-                Seluruh data sinkronisasi Google Sheet/Excel, hasil penilaian sampling QA, sanggahan petugas, dan kalibrasi otomatis tersimpan secara real-time di server cloud <span className="font-semibold text-slate-700">Firebase Firestore</span>. Perangkat dengan IP atau jaringan berbeda langsung membaca data terbaru tanpa memerlukan login akun Google.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleRefreshCrossDevice}
-              disabled={isFirebaseSyncing || isSyncing}
-              className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 transition cursor-pointer"
-              title="Muat ulang dan sinkronkan seluruh data terbaru langsung dari server Firebase Firestore"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isFirebaseSyncing ? 'animate-spin' : ''}`} />
-              {isFirebaseSyncing ? 'Menyinkronkan Firebase...' : 'Segarkan Data Firebase'}
-            </button>
-          </div>
-        </div>
-
-        {/* Realtime Cloud Sync & Public IP Accessibility Info Banner */}
-        <div className="p-3.5 bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
-          <div className="flex items-start gap-2.5">
-            <span className="p-1.5 rounded-lg bg-emerald-600 text-white shrink-0 mt-0.5">
-              <Sparkles className="w-4 h-4" />
-            </span>
-            <div>
-              <span className="font-bold text-emerald-950 block">
-                Sinkronisasi Otomatis Server Firebase Aktif untuk Semua Jaringan IP &amp; Publik
-              </span>
-              <p className="text-emerald-900/80 mt-0.5 leading-relaxed">
-                Setiap perubahan tiket, hasil sampling penilaian QA, catatan sanggahan, dan kalibrasi otomatis dipublikasikan ke database <code className="font-mono text-teal-900 font-bold">Firebase Firestore</code> sehingga perangkat dan IP lain langsung melihat pembaruan secara instan tanpa hambatan otentikasi domain.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-[11px]">
-          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <span className="text-slate-400 block font-medium">Server Cloud Aktif</span>
-            <span className="font-bold text-slate-800 truncate block mt-0.5">
-              Firebase Firestore (Real-Time)
-            </span>
-          </div>
-          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <span className="text-slate-400 block font-medium">Data Tersimpan di Cloud</span>
-            <span className="font-bold text-slate-800 truncate block mt-0.5">
-              {tickets.length.toLocaleString()} tiket • {evaluations.length.toLocaleString()} sampling • {calibrations.length.toLocaleString()} kalibrasi
-            </span>
-          </div>
-          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <span className="text-slate-400 block font-medium">Jangkauan Akses Jaringan</span>
-            <span className="font-bold text-emerald-800 truncate mt-0.5 flex items-center gap-1">
-              <Check className="w-3.5 h-3.5 text-emerald-600" />
-              Semua IP &amp; Jaringan Publik
-            </span>
-          </div>
-          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <span className="text-slate-400 block font-medium">Sinkronisasi Terakhir</span>
-            <span className="font-bold text-slate-800 truncate block mt-0.5">
-              {sheetConfig.lastSyncedAt || '-'}
-              {sheetConfig.syncedBy ? ` (${sheetConfig.syncedBy})` : ''}
-            </span>
-          </div>
-        </div>
       </div>
 
       {/* 9 Standard Columns Reference Cards */}
