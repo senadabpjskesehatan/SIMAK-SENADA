@@ -18,6 +18,7 @@ import {
   updateUsersInDb,
   clearAllDataInDb,
   mergeLocalStateInDb,
+  setFirestoreWriteQuotaDateInDb,
   saveServerDb,
   ServerDatabase,
 } from './src/serverDb';
@@ -892,6 +893,8 @@ app.post('/api/data/sync-state', (req, res) => {
         sanitizedState.tickets.length === 0 &&
         Array.isArray(sanitizedState.evaluations) &&
         sanitizedState.evaluations.length === 0;
+      const isExplicitTicketReplace =
+        isClearingAll || sanitizedState.sheetConfig?.syncMode === 'use_data';
 
       const merged: ServerDatabase = {
         ...current,
@@ -906,8 +909,13 @@ app.post('/api/data/sync-state', (req, res) => {
           ? [...(current.evaluations || []), ...sanitizedState.evaluations]
           : current.evaluations || [];
       const evalDedupe = deduplicateEvaluationsByTicketNumber(combinedEvals, deletedSet);
+      const combinedTickets = isExplicitTicketReplace
+        ? sanitizedState.tickets || []
+        : Array.isArray(sanitizedState.tickets)
+          ? [...(current.tickets || []), ...sanitizedState.tickets]
+          : current.tickets || [];
       const ticketDedupe = deduplicateTicketsPrioritizingSampled(
-        merged.tickets || [],
+        combinedTickets,
         evalDedupe.evaluations,
         deletedSet
       );
@@ -918,6 +926,8 @@ app.post('/api/data/sync-state', (req, res) => {
           ...merged.sheetConfig,
           totalSyncedRows: merged.tickets.length,
           totalEvaluations: merged.evaluations.length,
+          totalCalibrations: merged.calibrations.length,
+          syncRevision: Number(merged.sheetConfig.syncRevision || 0) || Date.now(),
         };
       }
       saveServerDb(merged);
@@ -945,6 +955,20 @@ app.post('/api/data/merge-local', (req, res) => {
   } catch (err: any) {
     console.error('Error merge-local in server:', err);
     res.status(500).json({ success: false, error: err?.message || 'Gagal menggabungkan data lokal QA ke server' });
+  }
+});
+
+// 14. POST Persist or Clear Firestore Daily Write Quota Status
+app.post('/api/data/quota-status', (req, res) => {
+  try {
+    const body = req.body || {};
+    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : null;
+    const db = setFirestoreWriteQuotaDateInDb(date);
+    broadcastDbUpdate(db);
+    res.json({ success: true, firestoreWriteQuotaDate: db.firestoreWriteQuotaDate || null, db });
+  } catch (err: any) {
+    console.error('Error updating quota-status in server:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui status kuota server' });
   }
 });
 

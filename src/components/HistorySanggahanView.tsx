@@ -123,10 +123,10 @@ export const HistorySanggahanView: React.FC = () => {
         setUploadStepText(text);
       });
       setUploadMsg({ success: res.success, text: res.message });
-    } catch (err: any) {
+    } catch (err) {
       setUploadMsg({
         success: false,
-        text: err?.message || 'Gagal membaca atau mengimpor berkas Excel.',
+        text: err instanceof Error ? err.message : 'Terjadi kesalahan saat mengimpor berkas Excel.',
       });
     } finally {
       setUploading(false);
@@ -438,7 +438,7 @@ export const HistorySanggahanView: React.FC = () => {
             <button
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
-              className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-60 cursor-pointer"
+              className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
             >
               {uploading ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -464,12 +464,12 @@ export const HistorySanggahanView: React.FC = () => {
                 <RefreshCw className="w-4 h-4 animate-spin text-teal-600" />
                 {uploadStepText || 'Memproses berkas Excel...'}
               </span>
-              <span>{uploadProgress}%</span>
+              <span className="tabular-nums">{uploadProgress}%</span>
             </div>
             <div className="w-full bg-teal-200 rounded-full h-2 overflow-hidden">
               <div
-                className="bg-teal-600 h-2 rounded-full transition-all duration-200"
-                style={{ width: `${Math.max(4, uploadProgress)}%` }}
+                className="bg-teal-600 h-2 rounded-full transition-all duration-300"
+                style={{ width: `${uploadProgress}%` }}
               ></div>
             </div>
           </div>

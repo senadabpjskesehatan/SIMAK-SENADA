@@ -25,6 +25,7 @@ export interface ServerDatabase {
   calibrations: CalibrationRecord[];
   sheetConfig: GoogleSheetConfig;
   deletedEvaluationIds?: string[];
+  firestoreWriteQuotaDate?: string;
 }
 
 const DB_DIR = (() => {
@@ -99,7 +100,12 @@ export function loadServerDb(): ServerDatabase {
             totalSyncedRows: ticketDedupe.tickets.length,
             totalEvaluations: evalDedupe.evaluations.length,
           },
-          deletedEvaluationIds: Array.from(deletedSet),
+          deletedEvaluationIds: Array.isArray(parsed.deletedEvaluationIds)
+            ? Array.from(deletedSet)
+            : [],
+          ...(typeof parsed.firestoreWriteQuotaDate === 'string' && parsed.firestoreWriteQuotaDate
+            ? { firestoreWriteQuotaDate: parsed.firestoreWriteQuotaDate }
+            : {}),
         };
         if (ticketDedupe.removedCount > 0 || evalDedupe.removedCount > 0) {
           saveServerDb(memoryDb);
@@ -817,6 +823,27 @@ export function clearAllDataInDb(): ServerDatabase {
     totalSyncedRows: 0,
     status: 'idle',
   };
+  saveServerDb(db);
+  return db;
+}
+
+/**
+ * Persist or clear today's Pacific write quota lock date across all clients
+ */
+export function setFirestoreWriteQuotaDateInDb(dateStr: string | null): ServerDatabase {
+  const db = loadServerDb();
+  const nextVal = dateStr && typeof dateStr === 'string' ? dateStr.trim() : '';
+  if (nextVal) {
+    if (db.firestoreWriteQuotaDate === nextVal) {
+      return db;
+    }
+    db.firestoreWriteQuotaDate = nextVal;
+  } else {
+    if (!db.firestoreWriteQuotaDate) {
+      return db;
+    }
+    delete db.firestoreWriteQuotaDate;
+  }
   saveServerDb(db);
   return db;
 }
