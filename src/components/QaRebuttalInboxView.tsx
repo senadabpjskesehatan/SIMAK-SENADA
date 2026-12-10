@@ -2,11 +2,14 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { SamplingEvaluation, KeputusanAkhirData, IndicatorScore, Indicator } from '../types';
 import { DEFAULT_NILAI_OPTIONS, getOptionPercentage } from '../data/mockData';
+import { getResetSamplingEligibility } from '../utils/resetUtils';
+import { ResetSamplingModal } from './ResetSamplingModal';
 import {
   Bell,
   CheckCircle2,
   XCircle,
   AlertTriangle,
+  AlertCircle,
   Scale,
   Send,
   MessageSquare,
@@ -18,6 +21,7 @@ import {
   X,
   Sparkles,
   RotateCcw,
+  RefreshCw,
   Users,
   Award,
   Lock,
@@ -26,10 +30,12 @@ import {
 export const QaRebuttalInboxView: React.FC = () => {
   const {
     evaluations,
+    calibrations,
     indicators,
     totalIndicatorWeight,
     currentUser,
     submitQaKeputusanAkhir,
+    resetSamplingEvaluation,
     setActiveTab,
   } = useApp();
 
@@ -72,6 +78,28 @@ export const QaRebuttalInboxView: React.FC = () => {
   const [catatanPutusan, setCatatanPutusan] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [toastSuccess, setToastSuccess] = useState<string | null>(null);
+  const [toastError, setToastError] = useState<string | null>(null);
+  const [resetTarget, setResetTarget] = useState<SamplingEvaluation | null>(null);
+  const [isResetting, setIsResetting] = useState(false);
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget || isResetting) return;
+    setIsResetting(true);
+    try {
+      const res = await resetSamplingEvaluation(resetTarget.id);
+      setResetTarget(null);
+      if (res.success) {
+        setToastError(null);
+        setToastSuccess(res.message);
+        setTimeout(() => setToastSuccess(null), 6000);
+      } else {
+        setToastError(res.message);
+        setTimeout(() => setToastError(null), 6000);
+      }
+    } finally {
+      setIsResetting(false);
+    }
+  };
 
   const getEnabledOptions = (ind: Indicator) => {
     return ind.pilihanNilai && ind.pilihanNilai.length > 0
@@ -256,7 +284,7 @@ export const QaRebuttalInboxView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Toast Success */}
+      {/* Toast Success / Error */}
       {toastSuccess && (
         <div className="p-4 rounded-xl bg-teal-50 border border-teal-200 text-teal-900 shadow-sm flex items-center justify-between animate-in fade-in">
           <div className="flex items-center gap-3">
@@ -269,6 +297,12 @@ export const QaRebuttalInboxView: React.FC = () => {
           >
             Lihat Rekap di History & Nilai Akhir
           </button>
+        </div>
+      )}
+      {toastError && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 shadow-sm flex items-center gap-3 animate-in fade-in">
+          <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          <p className="text-xs font-semibold">{toastError}</p>
         </div>
       )}
 
@@ -489,25 +523,49 @@ export const QaRebuttalInboxView: React.FC = () => {
                       : `Hanya dapat dinilai oleh ${item.qaName || 'QA pemberi nilai awal'} selaku asesor yang memberikan nilai awal.`}
                   </span>
 
-                  {isAssignedToMe ? (
-                    <button
-                      onClick={() => handleOpenReview(item)}
-                      className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
-                    >
-                      <Scale className="w-4 h-4" />
-                      Telaah Sanggahan & Tetapkan Nilai Akhir
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled
-                      title={`Sanggahan ini hanya dapat dinilai oleh ${item.qaName || 'QA penilai awal'}`}
-                      className="w-full sm:w-auto px-4 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 cursor-not-allowed"
-                    >
-                      <Lock className="w-3.5 h-3.5" />
-                      Terkunci (Penilai Awal: {item.qaName || 'QA Lain'})
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                    {isAssignedToMe ? (
+                      <button
+                        onClick={() => handleOpenReview(item)}
+                        className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <Scale className="w-4 h-4" />
+                        Telaah Sanggahan & Tetapkan Nilai Akhir
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        title={`Sanggahan ini hanya dapat dinilai oleh ${item.qaName || 'QA penilai awal'}`}
+                        className="w-full sm:w-auto px-4 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 cursor-not-allowed"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        Terkunci (Penilai Awal: {item.qaName || 'QA Lain'})
+                      </button>
+                    )}
+
+                    {(() => {
+                      const resetEligibility = getResetSamplingEligibility(item, calibrations);
+                      return (
+                        <button
+                          type="button"
+                          disabled={!resetEligibility.canReset}
+                          onClick={() => {
+                            if (resetEligibility.canReset) setResetTarget(item);
+                          }}
+                          title={resetEligibility.reason}
+                          className={`px-3 py-2 rounded-lg text-xs font-bold border transition flex items-center justify-center gap-1.5 ${
+                            resetEligibility.canReset
+                              ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer'
+                              : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+                          }`}
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Reset
+                        </button>
+                      );
+                    })()}
+                  </div>
                 </div>
               </div>
             );
@@ -775,6 +833,14 @@ export const QaRebuttalInboxView: React.FC = () => {
           </div>
         </div>
       )}
+      <ResetSamplingModal
+        target={resetTarget}
+        isResetting={isResetting}
+        onClose={() => {
+          if (!isResetting) setResetTarget(null);
+        }}
+        onConfirm={handleConfirmReset}
+      />
     </div>
   );
 };

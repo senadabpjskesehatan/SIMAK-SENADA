@@ -7,18 +7,25 @@ import {
   getServerDb,
   syncTicketsInDb,
   clearSyncedTicketsInDb,
+  deduplicateTicketsInDb,
   saveEvaluationInDb,
   saveCalibrationInDb,
   updateEvaluationInDb,
   deleteEvaluationsByPeriodInDb,
+  resetEvaluationInDb,
   updateIndicatorsInDb,
   resetIndicatorsInDb,
   updateUsersInDb,
   clearAllDataInDb,
+  mergeLocalStateInDb,
   saveServerDb,
   ServerDatabase,
 } from './src/serverDb';
 import { INITIAL_USERS } from './src/data/mockData';
+import {
+  deduplicateEvaluationsByTicketNumber,
+  deduplicateTicketsPrioritizingSampled,
+} from './src/utils/ticketDedupeUtils';
 
 dotenv.config({ quiet: true });
 
@@ -182,7 +189,7 @@ PENTING:
 - Kategori: ${ticket.kategori}
 - Pokok Masalah: ${ticket.pokokMasalah}
 - Topik Masalah: ${ticket.topikMasalah}
-- Rating Peserta: ${ticket.rating}/5
+- Rating Peserta: ${ticket.rating !== null && ticket.rating !== undefined && Number(ticket.rating) >= 1 ? `${ticket.rating}/5` : 'Kosong'}
 - Nama Petugas: ${ticket.namaPetugas}
 
 ISI KELUHAN / PERTANYAAN MASYARAKAT:
@@ -689,6 +696,20 @@ app.post('/api/data/clear-synced-tickets', (req, res) => {
   }
 });
 
+// 3c. POST Check & Deduplicate Existing Tickets (prioritizing sampled records)
+app.post('/api/data/deduplicate-tickets', (_req, res) => {
+  try {
+    const result = deduplicateTicketsInDb();
+    if (result.removedCount > 0) {
+      broadcastDbUpdate(result.db);
+    }
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error('Error deduplicate-tickets in server:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memeriksa duplikat tiket di server' });
+  }
+});
+
 // 4. POST Save Evaluation
 app.post('/api/data/evaluation', (req, res) => {
   try {
@@ -775,6 +796,25 @@ app.post('/api/data/delete-evaluations', (req, res) => {
   }
 });
 
+// 7b. POST Reset Single Sampling Evaluation (returns ticket to unsampled across all users)
+app.post('/api/data/reset-evaluation', (req, res) => {
+  try {
+    const { evaluationId } = req.body || {};
+    if (!evaluationId || typeof evaluationId !== 'string') {
+      return res.status(400).json({ success: false, message: 'ID evaluasi tidak valid.' });
+    }
+    const result = resetEvaluationInDb(evaluationId);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    broadcastDbUpdate(result.db);
+    res.json(result);
+  } catch (err: any) {
+    console.error('Error reset-evaluation in server:', err);
+    res.status(500).json({ success: false, message: err?.message || 'Gagal mereset hasil sampling di server.' });
+  }
+});
+
 // 8. POST Update Indicators
 app.post('/api/data/indicators', (req, res) => {
   try {
@@ -845,13 +885,41 @@ app.post('/api/data/sync-state', (req, res) => {
     if (state && typeof state === 'object') {
       const sanitizedState = Object.fromEntries(
         Object.entries(state).filter(([, v]) => v !== undefined)
-      );
+      ) as Partial<ServerDatabase>;
+      const isClearingAll =
+        sanitizedState.sheetConfig?.status === 'cleared' &&
+        Array.isArray(sanitizedState.tickets) &&
+        sanitizedState.tickets.length === 0 &&
+        Array.isArray(sanitizedState.evaluations) &&
+        sanitizedState.evaluations.length === 0;
+
       const merged: ServerDatabase = {
         ...current,
         ...sanitizedState,
         version: (current.version || 0) + 1,
         lastUpdated: new Date().toISOString(),
       };
+      const deletedSet = new Set<string>(merged.deletedEvaluationIds || []);
+      const combinedEvals = isClearingAll
+        ? []
+        : Array.isArray(sanitizedState.evaluations)
+          ? [...(current.evaluations || []), ...sanitizedState.evaluations]
+          : current.evaluations || [];
+      const evalDedupe = deduplicateEvaluationsByTicketNumber(combinedEvals, deletedSet);
+      const ticketDedupe = deduplicateTicketsPrioritizingSampled(
+        merged.tickets || [],
+        evalDedupe.evaluations,
+        deletedSet
+      );
+      merged.evaluations = evalDedupe.evaluations;
+      merged.tickets = ticketDedupe.tickets;
+      if (merged.sheetConfig) {
+        merged.sheetConfig = {
+          ...merged.sheetConfig,
+          totalSyncedRows: merged.tickets.length,
+          totalEvaluations: merged.evaluations.length,
+        };
+      }
       saveServerDb(merged);
       broadcastDbUpdate(merged);
       return res.json({ success: true, db: merged });
@@ -860,6 +928,23 @@ app.post('/api/data/sync-state', (req, res) => {
   } catch (err: any) {
     console.error('Error sync-state in server:', err);
     res.status(500).json({ success: false, error: err?.message || 'Gagal sinkronisasi state di server' });
+  }
+});
+
+// 13. POST Merge Local QA/Device Changes (used when Firebase quota is exceeded or reconnecting)
+app.post('/api/data/merge-local', (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = mergeLocalStateInDb({
+      evaluations: Array.isArray(body.evaluations) ? body.evaluations : [],
+      calibrations: Array.isArray(body.calibrations) ? body.calibrations : [],
+      deletedEvaluationIds: Array.isArray(body.deletedEvaluationIds) ? body.deletedEvaluationIds : [],
+    });
+    broadcastDbUpdate(result.db);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error('Error merge-local in server:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal menggabungkan data lokal QA ke server' });
   }
 });
 

@@ -56,7 +56,7 @@ function MainContent() {
             <div className="flex items-center gap-2">
               <span className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
               <span>
-                <strong>Mode Server Database Aktif:</strong> Kuota harian tulis Firestore Free Tier tercapai untuk hari ini. Seluruh data, tiket, dan evaluasi tetap tersimpan aman di Database Server (data/senada_db.json) dan tersinkronisasi realtime di semua perangkat & IP.
+                <strong>Mode Lokal & Server Aktif:</strong> Kuota harian tulis Firebase tercapai untuk hari ini (reset otomatis tengah malam waktu Pasifik). Setiap QA tetap dapat melanjutkan sampling di perangkat masing-masing dan perubahan lokal otomatis digabungkan melalui server.
               </span>
             </div>
             <a

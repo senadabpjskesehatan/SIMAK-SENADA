@@ -26,7 +26,9 @@ import {
 } from 'lucide-react';
 import { generateSampleGoogleSheetCSV, cleanCategory } from '../utils/csvParser';
 import { formatJakartaTime } from '../utils/dateUtils';
-import { Ticket } from '../types';
+import { getResetSamplingEligibility } from '../utils/resetUtils';
+import { ResetSamplingModal } from './ResetSamplingModal';
+import { SamplingEvaluation, Ticket } from '../types';
 
 export const GoogleSheetSyncView: React.FC = () => {
   const {
@@ -35,7 +37,11 @@ export const GoogleSheetSyncView: React.FC = () => {
     importExcelFile,
     loadSampleSheetData,
     clearSyncedData,
+    deduplicateExistingTickets,
     tickets,
+    evaluations,
+    calibrations,
+    resetSamplingEvaluation,
     setActiveTab,
   } = useApp();
 
@@ -72,6 +78,73 @@ export const GoogleSheetSyncView: React.FC = () => {
   // Detail Modal inspection
   const [inspectTicket, setInspectTicket] = useState<Ticket | null>(null);
 
+  // Reset Sampling Modal & Toast
+  const [resetTarget, setResetTarget] = useState<SamplingEvaluation | null>(null);
+  const [isResetting, setIsResetting] = useState(false);
+  const [resetToast, setResetToast] = useState<{ success: boolean; text: string } | null>(null);
+
+  // Deduplicate existing tickets state
+  const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
+  const [dedupeNotice, setDedupeNotice] = useState<{
+    success: boolean;
+    removedCount: number;
+    message: string;
+  } | null>(null);
+
+  const duplicateStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    let duplicateRows = 0;
+    tickets.forEach((t) => {
+      const k = String(t.nomorTiket ?? '').trim().toLowerCase();
+      if (!k) return;
+      const next = (counts.get(k) || 0) + 1;
+      counts.set(k, next);
+      if (next > 1) duplicateRows++;
+    });
+    return { duplicateRows };
+  }, [tickets]);
+
+  const handleCheckAndDeduplicate = async () => {
+    if (isCheckingDuplicates) return;
+    setIsCheckingDuplicates(true);
+    setDedupeNotice(null);
+    try {
+      const res = await deduplicateExistingTickets();
+      setDedupeNotice({
+        success: res.success,
+        removedCount: res.removedCount,
+        message: res.message,
+      });
+      setCurrentPage(1);
+    } finally {
+      setIsCheckingDuplicates(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget || isResetting) return;
+    setIsResetting(true);
+    try {
+      const res = await resetSamplingEvaluation(resetTarget.id);
+      setResetTarget(null);
+      setResetToast({ success: res.success, text: res.message });
+      setTimeout(() => setResetToast(null), 6000);
+    } finally {
+      setIsResetting(false);
+    }
+  };
+
+  const { evalById, evalByTicketNo } = useMemo(() => {
+    const byId = new Map<string, SamplingEvaluation>();
+    const byNo = new Map<string, SamplingEvaluation>();
+    evaluations.forEach((e) => {
+      if (e.id) byId.set(e.id, e);
+      const no = String(e.nomorTiket || e.ticket?.nomorTiket || '').trim().toLowerCase();
+      if (no && !byNo.has(no)) byNo.set(no, e);
+    });
+    return { evalById: byId, evalByTicketNo: byNo };
+  }, [evaluations]);
+
   // Table filter & pagination
   const [previewSearch, setPreviewSearch] = useState('');
   const [previewCategory, setPreviewCategory] = useState<string>('all');
@@ -83,7 +156,7 @@ export const GoogleSheetSyncView: React.FC = () => {
   const progressSteps = [
     { id: 1, label: 'Koneksi Sumber Data', minPercent: 15 },
     { id: 2, label: 'Pembacaan Lembar Kerja', minPercent: 40 },
-    { id: 3, label: 'Pemetaan 9 Kolom Standar', minPercent: 65 },
+    { id: 3, label: 'Pemetaan 10 Kolom Standar', minPercent: 65 },
     { id: 4, label: 'Validasi & Penyimpanan', minPercent: 85 },
   ];
 
@@ -272,7 +345,8 @@ export const GoogleSheetSyncView: React.FC = () => {
           t.pokokMasalah.toLowerCase().includes(q) ||
           t.topikMasalah.toLowerCase().includes(q) ||
           t.isiKeluhan.toLowerCase().includes(q) ||
-          t.isiJawaban.toLowerCase().includes(q);
+          t.isiJawaban.toLowerCase().includes(q) ||
+          (t.interaksi || '').toLowerCase().includes(q);
         if (!matches) return false;
       }
       if (previewCategory !== 'all') {
@@ -303,10 +377,28 @@ export const GoogleSheetSyncView: React.FC = () => {
     { name: 'isi jawaban', desc: 'Teks lengkap respons/jawaban yang diberikan petugas' },
     { name: 'rating', desc: 'Rating kepuasan peserta (skala 1 s.d. 5 bintang)' },
     { name: 'nama petugas', desc: 'Nama lengkap petugas/agent yang menjawab tiket' },
+    { name: 'interaksi', desc: 'Isian interaksi sesuai pada Google Sheet (mendukung header interaksi / interkasi / kanal)' },
   ];
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
+      {resetToast && (
+        <div
+          className={`p-4 rounded-xl border shadow-sm flex items-center gap-3 animate-in fade-in ${
+            resetToast.success
+              ? 'bg-teal-50 border-teal-200 text-teal-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          {resetToast.success ? (
+            <CheckCircle2 className="w-5 h-5 text-teal-600 shrink-0" />
+          ) : (
+            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          )}
+          <p className="text-xs font-semibold">{resetToast.text}</p>
+        </div>
+      )}
+
       {/* Header Banner */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-2xs">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
@@ -730,11 +822,11 @@ export const GoogleSheetSyncView: React.FC = () => {
         </form>
       </div>
 
-      {/* 9 Standard Columns Reference Cards */}
+      {/* 10 Standard Columns Reference Cards */}
       <div className="bg-slate-50 rounded-2xl border border-slate-200 p-5 space-y-3">
         <div className="flex items-center gap-2 text-slate-800 font-bold text-xs uppercase tracking-wider">
           <Info className="w-4 h-4 text-teal-700" />
-          Acuan 9 Kolom Standar Google Sheet BPJS Kesehatan
+          Acuan 10 Kolom Standar Google Sheet BPJS Kesehatan
         </div>
         <p className="text-xs text-slate-600">
           Sistem secara cerdas mendeteksi sinonim nama kolom bahasa Indonesia (huruf besar/kecil, spasi, atau garis bawah). Pastikan spreadsheet Anda memuat kolom-kolom berikut:
@@ -761,13 +853,18 @@ export const GoogleSheetSyncView: React.FC = () => {
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs space-y-4 p-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-base font-bold text-slate-900">
                 Pratinjau Tiket Tersinkronisasi ({filteredPreview.length} Baris Ditemukan)
               </h3>
               <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-teal-50 text-teal-700 border border-teal-200">
                 Total {tickets.length} Tiket
               </span>
+              {duplicateStats.duplicateRows > 0 && (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                  {duplicateStats.duplicateRows} Duplikat
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               Data tiket tersimpan permanen dan siap digunakan untuk penarikan sampling acak oleh Quality Assurance
@@ -822,6 +919,23 @@ export const GoogleSheetSyncView: React.FC = () => {
             </select>
 
             <button
+              type="button"
+              disabled={tickets.length === 0 || isCheckingDuplicates}
+              onClick={handleCheckAndDeduplicate}
+              title="Cek nomor tiket yang sama pada data yang ada dan hapus duplikatnya (data yang sudah disampling diprioritaskan tetap dipertahankan)"
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition shrink-0 border flex items-center gap-1.5 ${
+                tickets.length === 0 || isCheckingDuplicates
+                  ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                  : duplicateStats.duplicateRows > 0
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 cursor-pointer'
+                  : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200 cursor-pointer'
+              }`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingDuplicates ? 'animate-spin' : ''}`} />
+              {duplicateStats.duplicateRows > 0 ? 'Hapus Duplikat' : 'Cek Duplikat'}
+            </button>
+
+            <button
               onClick={() => setActiveTab('sampling')}
               className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs font-bold transition shrink-0 shadow-2xs cursor-pointer"
             >
@@ -829,6 +943,34 @@ export const GoogleSheetSyncView: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {dedupeNotice && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+              !dedupeNotice.success
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : dedupeNotice.removedCount > 0
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-slate-50 border-slate-200 text-slate-700'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-medium">
+              {dedupeNotice.success ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              )}
+              <span>{dedupeNotice.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDedupeNotice(null)}
+              className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Tickets Data Table */}
         {tickets.length === 0 ? (
@@ -866,6 +1008,7 @@ export const GoogleSheetSyncView: React.FC = () => {
                     <th className="py-3 px-3">Tanggal</th>
                     <th className="py-3 px-3">Kategori</th>
                     <th className="py-3 px-3">Pokok Masalah</th>
+                    <th className="py-3 px-3">Interaksi</th>
                     <th className="py-3 px-3">Petugas</th>
                     <th className="py-3 px-3 text-center">Rating</th>
                     <th className="py-3 px-3 text-center">Status Sampling</th>
@@ -876,7 +1019,7 @@ export const GoogleSheetSyncView: React.FC = () => {
                   {paginatedTickets.map((t, idx) => (
                     <tr key={`sync-tkt-${t.nomorTiket || 'row'}-${idx}`} className="hover:bg-slate-50/80 transition">
                       <td className="py-2.5 px-3.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        {t.nomorTiket}
+                        {t.nomorTiket !== undefined && t.nomorTiket !== null ? String(t.nomorTiket) : ''}
                       </td>
                       <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">
                         {t.tanggalTiket}
@@ -898,13 +1041,23 @@ export const GoogleSheetSyncView: React.FC = () => {
                         <div className="font-medium truncate">{t.pokokMasalah}</div>
                         <div className="text-[10px] text-slate-400 truncate">{t.topikMasalah}</div>
                       </td>
+                      <td className="py-2.5 px-3 text-slate-700 max-w-[160px]">
+                        <div className="truncate font-medium" title={t.interaksi || ''}>
+                          {t.interaksi || '-'}
+                        </div>
+                      </td>
                       <td className="py-2.5 px-3 font-semibold text-slate-800 whitespace-nowrap">
                         {t.namaPetugas}
                       </td>
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <span className="font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                          {t.rating} ★
-                        </span>
+                        {t.rating !== null &&
+                        t.rating !== undefined &&
+                        Number(t.rating) >= 1 &&
+                        Number(t.rating) <= 5 ? (
+                          <span className="font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                            {t.rating} ★
+                          </span>
+                        ) : null}
                       </td>
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
                         {t.sampled ? (
@@ -918,15 +1071,43 @@ export const GoogleSheetSyncView: React.FC = () => {
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setInspectTicket(t)}
-                          className="px-2.5 py-1 text-slate-700 hover:text-emerald-700 bg-slate-100 hover:bg-emerald-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 mx-auto transition cursor-pointer"
-                          title="Lihat keluhan dan jawaban lengkap"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          Detail
-                        </button>
+                        {(() => {
+                          const normalizedNo = String(t.nomorTiket || '').trim().toLowerCase();
+                          const matchedEval =
+                            (t.samplingId ? evalById.get(t.samplingId) : undefined) ||
+                            (normalizedNo ? evalByTicketNo.get(normalizedNo) : undefined);
+                          const resetEligibility = getResetSamplingEligibility(matchedEval, calibrations);
+
+                          return (
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setInspectTicket(t)}
+                                className="px-2.5 py-1 text-slate-700 hover:text-emerald-700 bg-slate-100 hover:bg-emerald-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                                title="Lihat keluhan dan jawaban lengkap"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                Detail
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!resetEligibility.canReset}
+                                onClick={() => {
+                                  if (resetEligibility.canReset && matchedEval) setResetTarget(matchedEval);
+                                }}
+                                title={resetEligibility.reason}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition flex items-center gap-1 ${
+                                  resetEligibility.canReset
+                                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer'
+                                    : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+                                }`}
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                Reset
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </td>
                     </tr>
                   ))}
@@ -1020,7 +1201,14 @@ export const GoogleSheetSyncView: React.FC = () => {
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 block font-medium">Rating Peserta</span>
-                <span className="font-bold text-amber-600">{inspectTicket.rating} ★</span>
+                {inspectTicket.rating !== null &&
+                inspectTicket.rating !== undefined &&
+                Number(inspectTicket.rating) >= 1 &&
+                Number(inspectTicket.rating) <= 5 ? (
+                  <span className="font-bold text-amber-600">{inspectTicket.rating} ★</span>
+                ) : (
+                  <span className="text-slate-400 italic font-medium">-</span>
+                )}
               </div>
             </div>
 
@@ -1047,6 +1235,7 @@ export const GoogleSheetSyncView: React.FC = () => {
             <div className="flex items-center justify-between pt-3 border-t border-slate-100">
               <span className="text-xs text-slate-400">
                 Topik: {inspectTicket.topikMasalah}
+                {inspectTicket.interaksi ? ` · Interaksi: ${inspectTicket.interaksi}` : ''}
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -1185,6 +1374,14 @@ export const GoogleSheetSyncView: React.FC = () => {
           </div>
         </div>
       )}
+      <ResetSamplingModal
+        target={resetTarget}
+        isResetting={isResetting}
+        onClose={() => {
+          if (!isResetting) setResetTarget(null);
+        }}
+        onConfirm={handleConfirmReset}
+      />
     </div>
   );
 };

@@ -21,8 +21,9 @@ export interface Ticket {
   topikMasalah: string;    // Topik Masalah
   isiKeluhan: string;      // Isi Keluhan Peserta / Pelapor
   isiJawaban: string;      // Isi Jawaban Petugas
-  rating: number;          // Rating (1-5)
+  rating: number | null;   // Rating (1-5), null jika 0 atau kosong
   namaPetugas: string;     // Nama Petugas
+  interaksi?: string;      // Interaksi / Kanal Interaksi sesuai kolom Google Sheet
   sampled?: boolean;
   samplingId?: string;
 }
@@ -97,6 +98,8 @@ export interface SamplingEvaluation {
   qaId: string;
   qaName: string;
   tanggalSampling: string;
+  sampledAt?: string;         // Tanggal dan waktu sampling lengkap (YYYY-MM-DD HH:mm:ss)
+  sampledAtMs?: number;       // Epoch millisecond waktu sampling untuk pengurutan akurat
   scores: IndicatorScore[];
   nilaiAwal: number;          // Rata-rata terbobot nilai awal QA
   catatanAwalQA: string;
@@ -153,6 +156,14 @@ export interface CalibrationFilterState {
   kategori: string;
   pokokMasalah: string;
   topikMasalah: string;
+}
+
+export interface SamplingFilterState {
+  namaPetugas: string;
+  kategori: string;
+  pokokMasalah: string;
+  topikMasalah: string;
+  searchQuery: string;
 }
 
 export interface FilterState {

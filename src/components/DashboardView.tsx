@@ -117,11 +117,20 @@ export const DashboardView: React.FC = () => {
     ? Math.round((rebuttedEvaluations.length / sampledTickets) * 100)
     : 0;
 
-  // Participant Satisfaction (Rating 1-5)
-  const averageCustomerRating = useMemo(() => {
-    if (filteredTickets.length === 0) return 0;
-    const sum = filteredTickets.reduce((acc, curr) => acc + (curr.rating || 5), 0);
-    return Math.round((sum / filteredTickets.length) * 10) / 10;
+  // Participant Satisfaction (Rating 1-5 only; 0 and empty values are excluded)
+  const { averageCustomerRating, ratedTicketCount } = useMemo(() => {
+    const validRatings = filteredTickets
+      .filter((t) => t.rating !== null && t.rating !== undefined)
+      .map((t) => Number(t.rating))
+      .filter((r) => !isNaN(r) && r >= 1 && r <= 5);
+    if (validRatings.length === 0) {
+      return { averageCustomerRating: 0, ratedTicketCount: 0 };
+    }
+    const sum = validRatings.reduce((acc, curr) => acc + curr, 0);
+    return {
+      averageCustomerRating: Math.round((sum / validRatings.length) * 10) / 10,
+      ratedTicketCount: validRatings.length,
+    };
   }, [filteredTickets]);
 
   // Performance per Agent Leaderboard
@@ -176,7 +185,12 @@ export const DashboardView: React.FC = () => {
     sourceTickets.forEach((t) => {
       const current = map.get(t.namaPetugas) || { total: 0, sampled: 0, scoreSum: 0, disputes: 0, ratings: [] };
       current.total += 1;
-      if (t.rating) current.ratings.push(t.rating);
+      if (t.rating !== null && t.rating !== undefined) {
+        const ratingNum = Number(t.rating);
+        if (!isNaN(ratingNum) && ratingNum >= 1 && ratingNum <= 5) {
+          current.ratings.push(ratingNum);
+        }
+      }
       map.set(t.namaPetugas, current);
     });
 
@@ -194,7 +208,7 @@ export const DashboardView: React.FC = () => {
         const avgScore = stat.sampled > 0 ? Math.round((stat.scoreSum / stat.sampled) * 10) / 10 : 0;
         const avgRating = stat.ratings.length > 0
           ? Math.round((stat.ratings.reduce((a, b) => a + b, 0) / stat.ratings.length) * 10) / 10
-          : 5;
+          : 0;
         return {
           name,
           totalTickets: stat.total,
@@ -536,12 +550,16 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-slate-900">
-              {averageCustomerRating.toFixed(1)}
+              {ratedTicketCount > 0 ? averageCustomerRating.toFixed(1) : '-'}
             </span>
             <span className="text-xs text-slate-400">/ 5.0 Bintang</span>
           </div>
           <div className="mt-2 flex items-center gap-1 text-[11px] text-slate-500">
-            <span className="text-emerald-700 font-medium">Berdasarkan ulasan peserta</span>
+            <span className="text-emerald-700 font-medium">
+              {ratedTicketCount > 0
+                ? `Dari ${ratedTicketCount} ulasan terisi (skala 1–5)`
+                : 'Belum ada ulasan terisi (skala 1–5)'}
+            </span>
           </div>
         </div>
       </div>

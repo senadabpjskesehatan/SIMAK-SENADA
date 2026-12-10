@@ -1,8 +1,10 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { Ticket, IndicatorScore } from '../types';
+import { Ticket, IndicatorScore, SamplingEvaluation } from '../types';
 import { DEFAULT_NILAI_OPTIONS, getOptionPercentage } from '../data/mockData';
 import { cleanCategory } from '../utils/csvParser';
+import { getResetSamplingEligibility } from '../utils/resetUtils';
+import { ResetSamplingModal } from './ResetSamplingModal';
 import {
   Scale,
   Sparkles,
@@ -30,19 +32,35 @@ export const SamplingView: React.FC = () => {
   const {
     tickets,
     evaluations,
+    calibrations,
     indicators,
     createSamplingEvaluation,
     evaluateTicketWithAI,
+    resetSamplingEvaluation,
     totalIndicatorWeight,
     setActiveTab,
+    samplingFilters,
+    setSamplingFilters,
+    resetSamplingFilters,
   } = useApp();
 
-  // 4 Required Filter states: Nama Petugas, Kategori, Pokok Masalah, Topik Masalah
-  const [selectedAgent, setSelectedAgent] = useState('all');
-  const [selectedCategory, setSelectedCategory] = useState('all');
-  const [selectedPokokMasalah, setSelectedPokokMasalah] = useState('all');
-  const [selectedTopikMasalah, setSelectedTopikMasalah] = useState('all');
-  const [searchQuery, setSearchQuery] = useState('');
+  // 4 Required Filter states + Search persisted in AppContext across tab navigation & sampling completion
+  const selectedAgent = samplingFilters.namaPetugas;
+  const selectedCategory = samplingFilters.kategori;
+  const selectedPokokMasalah = samplingFilters.pokokMasalah;
+  const selectedTopikMasalah = samplingFilters.topikMasalah;
+  const searchQuery = samplingFilters.searchQuery;
+
+  const setSelectedAgent = (val: string) =>
+    setSamplingFilters((prev) => ({ ...prev, namaPetugas: val }));
+  const setSelectedCategory = (val: string) =>
+    setSamplingFilters((prev) => ({ ...prev, kategori: val }));
+  const setSelectedPokokMasalah = (val: string) =>
+    setSamplingFilters((prev) => ({ ...prev, pokokMasalah: val }));
+  const setSelectedTopikMasalah = (val: string) =>
+    setSamplingFilters((prev) => ({ ...prev, topikMasalah: val }));
+  const setSearchQuery = (val: string) =>
+    setSamplingFilters((prev) => ({ ...prev, searchQuery: val }));
 
   // Default: display all matching unsampled tickets immediately
   const [sampledTicketsList, setSampledTicketsList] = useState<Ticket[]>([]);
@@ -60,6 +78,24 @@ export const SamplingView: React.FC = () => {
 
   // Success message after submission
   const [successToast, setSuccessToast] = useState<{ show: boolean; ticketNo: string; agent: string } | null>(null);
+
+  // Reset confirmation modal & toast
+  const [resetTarget, setResetTarget] = useState<SamplingEvaluation | null>(null);
+  const [isResetting, setIsResetting] = useState(false);
+  const [resetToast, setResetToast] = useState<{ success: boolean; text: string } | null>(null);
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget || isResetting) return;
+    setIsResetting(true);
+    try {
+      const res = await resetSamplingEvaluation(resetTarget.id);
+      setResetTarget(null);
+      setResetToast({ success: res.success, text: res.message });
+      setTimeout(() => setResetToast(null), 6000);
+    } finally {
+      setIsResetting(false);
+    }
+  };
 
   // Set of ticket numbers that already have a sampling evaluation
   const sampledNomorTiketSet = useMemo(() => {
@@ -199,29 +235,33 @@ export const SamplingView: React.FC = () => {
       }));
   }, [tickets, selectedAgent, selectedCategory, selectedPokokMasalah, sampledNomorTiketSet]);
 
-  // Auto-reset dependent filter values if they are no longer in the cascading options list
-  useEffect(() => {
+  // Keep active filter values persisted even when 0 remaining unsampled tickets match
+  const renderedAgentOptions = useMemo(() => {
     if (selectedAgent !== 'all' && !agentOptions.some((o) => o.value === selectedAgent)) {
-      setSelectedAgent('all');
+      return [{ value: selectedAgent, label: `${selectedAgent} (0)`, count: 0 }, ...agentOptions];
     }
+    return agentOptions;
   }, [agentOptions, selectedAgent]);
 
-  useEffect(() => {
+  const renderedCategoryOptions = useMemo(() => {
     if (selectedCategory !== 'all' && !categoryOptions.some((o) => o.value === selectedCategory)) {
-      setSelectedCategory('all');
+      return [{ value: selectedCategory, label: `${selectedCategory} (0)`, count: 0 }, ...categoryOptions];
     }
+    return categoryOptions;
   }, [categoryOptions, selectedCategory]);
 
-  useEffect(() => {
+  const renderedPokokMasalahOptions = useMemo(() => {
     if (selectedPokokMasalah !== 'all' && !pokokMasalahOptions.some((o) => o.value === selectedPokokMasalah)) {
-      setSelectedPokokMasalah('all');
+      return [{ value: selectedPokokMasalah, label: `${selectedPokokMasalah} (0)`, count: 0 }, ...pokokMasalahOptions];
     }
+    return pokokMasalahOptions;
   }, [pokokMasalahOptions, selectedPokokMasalah]);
 
-  useEffect(() => {
+  const renderedTopikMasalahOptions = useMemo(() => {
     if (selectedTopikMasalah !== 'all' && !topikMasalahOptions.some((o) => o.value === selectedTopikMasalah)) {
-      setSelectedTopikMasalah('all');
+      return [{ value: selectedTopikMasalah, label: `${selectedTopikMasalah} (0)`, count: 0 }, ...topikMasalahOptions];
     }
+    return topikMasalahOptions;
   }, [topikMasalahOptions, selectedTopikMasalah]);
 
   // Check if any filter is active
@@ -229,13 +269,11 @@ export const SamplingView: React.FC = () => {
     selectedAgent !== 'all' ||
     selectedCategory !== 'all' ||
     selectedPokokMasalah !== 'all' ||
-    selectedTopikMasalah !== 'all';
+    selectedTopikMasalah !== 'all' ||
+    searchQuery.trim() !== '';
 
   const handleResetFilters = () => {
-    setSelectedAgent('all');
-    setSelectedCategory('all');
-    setSelectedPokokMasalah('all');
-    setSelectedTopikMasalah('all');
+    resetSamplingFilters();
   };
 
   // Live matching tickets according to current filters & search
@@ -308,7 +346,7 @@ export const SamplingView: React.FC = () => {
       `"${t.pokokMasalah}"`,
       `"${t.topikMasalah}"`,
       t.sampled ? 'Sudah Disampling' : 'Belum Disampling',
-      t.rating,
+      t.rating ?? '',
     ]);
     const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -440,6 +478,23 @@ export const SamplingView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {resetToast && (
+        <div
+          className={`p-4 rounded-xl border shadow-sm flex items-center gap-3 animate-in fade-in ${
+            resetToast.success
+              ? 'bg-teal-50 border-teal-200 text-teal-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          {resetToast.success ? (
+            <CheckCircle2 className="w-5 h-5 text-teal-600 shrink-0" />
+          ) : (
+            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          )}
+          <p className="text-xs font-semibold">{resetToast.text}</p>
+        </div>
+      )}
+
       {/* Success Notification Banner */}
       {successToast && (
         <div className="p-4 rounded-xl bg-teal-50 border border-teal-200 text-teal-900 shadow-sm flex items-center justify-between animate-in fade-in slide-in-from-top-2">
@@ -515,7 +570,7 @@ export const SamplingView: React.FC = () => {
               className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium text-slate-800 transition"
             >
               <option value="all">Semua Petugas ({agentOptions.length})</option>
-              {agentOptions.map((opt, idx) => (
+              {renderedAgentOptions.map((opt, idx) => (
                 <option key={`agent-opt-${opt.value}-${idx}`} value={opt.value}>
                   {opt.label}
                 </option>
@@ -545,7 +600,7 @@ export const SamplingView: React.FC = () => {
               className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium text-slate-800 transition"
             >
               <option value="all">Semua Kategori ({categoryOptions.length})</option>
-              {categoryOptions.map((opt, idx) => (
+              {renderedCategoryOptions.map((opt, idx) => (
                 <option key={`cat-opt-${opt.value}-${idx}`} value={opt.value}>
                   {opt.label}
                 </option>
@@ -575,7 +630,7 @@ export const SamplingView: React.FC = () => {
               className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium text-slate-800 transition"
             >
               <option value="all">Semua Pokok Masalah ({pokokMasalahOptions.length})</option>
-              {pokokMasalahOptions.map((opt, idx) => (
+              {renderedPokokMasalahOptions.map((opt, idx) => (
                 <option key={`pokok-opt-${opt.value}-${idx}`} value={opt.value}>
                   {opt.label}
                 </option>
@@ -605,7 +660,7 @@ export const SamplingView: React.FC = () => {
               className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium text-slate-800 transition"
             >
               <option value="all">Semua Topik Masalah ({topikMasalahOptions.length})</option>
-              {topikMasalahOptions.map((opt, idx) => (
+              {renderedTopikMasalahOptions.map((opt, idx) => (
                 <option key={`topik-opt-${opt.value}-${idx}`} value={opt.value}>
                   {opt.label}
                 </option>
@@ -633,15 +688,18 @@ export const SamplingView: React.FC = () => {
               Hanya Tiket Belum Disampling
             </span>
 
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={handleResetFilters}
-                className="text-xs text-rose-600 hover:text-rose-700 font-semibold px-2.5 py-1 rounded-lg border border-rose-200 hover:bg-rose-50 transition cursor-pointer"
-              >
-                Reset Semua Filter
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!hasActiveFilters}
+              className={`text-xs font-semibold px-2.5 py-1 rounded-lg border transition ${
+                hasActiveFilters
+                  ? 'text-rose-600 hover:text-rose-700 border-rose-200 hover:bg-rose-50 cursor-pointer'
+                  : 'text-slate-400 border-slate-200 bg-slate-50 cursor-not-allowed opacity-60'
+              }`}
+            >
+              Reset Semua Filter
+            </button>
           </div>
 
           <div className="text-slate-500 font-medium flex items-center gap-2">
@@ -785,17 +843,24 @@ export const SamplingView: React.FC = () => {
                         <span>{ticket.namaPetugas}</span>
                       </div>
                       <div className="flex items-center gap-1 mt-1 text-amber-500">
-                        {Array.from({ length: 5 }).map((_, i) => (
-                          <Star
-                            key={`star-${ticket.nomorTiket || 'tkt'}-${idx}-${i}`}
-                            className={`w-3 h-3 ${
-                              i < ticket.rating ? 'fill-amber-400 text-amber-400' : 'text-slate-200'
-                            }`}
-                          />
-                        ))}
-                        <span className="text-[11px] text-slate-500 ml-1 font-semibold">
-                          {ticket.rating}.0
-                        </span>
+                        {ticket.rating !== null &&
+                        ticket.rating !== undefined &&
+                        Number(ticket.rating) >= 1 &&
+                        Number(ticket.rating) <= 5 ? (
+                          <>
+                            {Array.from({ length: 5 }).map((_, i) => (
+                              <Star
+                                key={`star-${ticket.nomorTiket || 'tkt'}-${idx}-${i}`}
+                                className={`w-3 h-3 ${
+                                  i < Number(ticket.rating) ? 'fill-amber-400 text-amber-400' : 'text-slate-200'
+                                }`}
+                              />
+                            ))}
+                            <span className="text-[11px] text-slate-500 ml-1 font-semibold">
+                              {ticket.rating}.0
+                            </span>
+                          </>
+                        ) : null}
                       </div>
                     </td>
 
@@ -812,17 +877,48 @@ export const SamplingView: React.FC = () => {
                     </td>
 
                     <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                      <button
-                        onClick={() => handleOpenScoring(ticket)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ml-auto ${
-                          ticket.sampled
-                            ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                            : 'bg-teal-700 hover:bg-teal-800 text-white shadow-2xs'
-                        }`}
-                      >
-                        <Scale className="w-3.5 h-3.5" />
-                        {ticket.sampled ? 'Ubah Penilaian' : 'Nilai Jawaban'}
-                      </button>
+                      {(() => {
+                        const normalizedNo = String(ticket.nomorTiket || '').trim().toLowerCase();
+                        const matchedEval = evaluations.find(
+                          (e) =>
+                            (ticket.samplingId && e.id === ticket.samplingId) ||
+                            (normalizedNo !== '' &&
+                              String(e.nomorTiket || e.ticket?.nomorTiket || '').trim().toLowerCase() === normalizedNo)
+                        );
+                        const resetEligibility = getResetSamplingEligibility(matchedEval, calibrations);
+
+                        return (
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              onClick={() => handleOpenScoring(ticket)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                                ticket.sampled
+                                  ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                  : 'bg-teal-700 hover:bg-teal-800 text-white shadow-2xs'
+                              }`}
+                            >
+                              <Scale className="w-3.5 h-3.5" />
+                              {ticket.sampled ? 'Ubah Penilaian' : 'Nilai Jawaban'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!resetEligibility.canReset}
+                              onClick={() => {
+                                if (resetEligibility.canReset && matchedEval) setResetTarget(matchedEval);
+                              }}
+                              title={resetEligibility.reason}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition flex items-center gap-1.5 ${
+                                resetEligibility.canReset
+                                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer'
+                                  : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+                              }`}
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              Reset
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </td>
                   </tr>
                 ))
@@ -898,7 +994,13 @@ export const SamplingView: React.FC = () => {
                       Isi Keluhan / Pertanyaan Peserta
                     </span>
                     <span className="text-xs text-slate-500 font-medium">
-                      Rating: {activeTicket.rating} / 5 ★
+                      Rating:{' '}
+                      {activeTicket.rating !== null &&
+                      activeTicket.rating !== undefined &&
+                      Number(activeTicket.rating) >= 1 &&
+                      Number(activeTicket.rating) <= 5
+                        ? `${activeTicket.rating} / 5 ★`
+                        : '-'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed mt-2">
@@ -1142,6 +1244,14 @@ export const SamplingView: React.FC = () => {
           </div>
         </div>
       )}
+      <ResetSamplingModal
+        target={resetTarget}
+        isResetting={isResetting}
+        onClose={() => {
+          if (!isResetting) setResetTarget(null);
+        }}
+        onConfirm={handleConfirmReset}
+      />
     </div>
   );
 };

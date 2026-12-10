@@ -3,12 +3,20 @@ import { useApp } from '../context/AppContext';
 import { SamplingEvaluation } from '../types';
 import { INITIAL_INDICATORS } from '../data/mockData';
 import { buildAgentTeamMap, isAgentInTeam } from '../utils/teamUtils';
+import {
+  getSamplingDateMinuteDisplay,
+  getSamplingDisplayDateTime,
+  sortEvaluationsBySamplingDateDesc,
+} from '../utils/dateUtils';
+import { getResetSamplingEligibility } from '../utils/resetUtils';
+import { ResetSamplingModal } from './ResetSamplingModal';
 import * as XLSX from 'xlsx';
 import {
   History,
   CheckCircle2,
   XCircle,
   AlertTriangle,
+  AlertCircle,
   Clock,
   User,
   Search,
@@ -20,10 +28,11 @@ import {
   ShieldCheck,
   Scale,
   FileSpreadsheet,
+  RefreshCw,
 } from 'lucide-react';
 
 export const HistorySanggahanView: React.FC = () => {
-  const { evaluations, indicators, currentUser, users, importEvaluationsFromExcel } = useApp();
+  const { evaluations, calibrations, indicators, currentUser, users, importEvaluationsFromExcel, resetSamplingEvaluation } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAgent, setSelectedAgent] = useState('all');
@@ -34,7 +43,23 @@ export const HistorySanggahanView: React.FC = () => {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadStepText, setUploadStepText] = useState('');
   const [uploadMsg, setUploadMsg] = useState<{ success: boolean; text: string } | null>(null);
+  const [resetTarget, setResetTarget] = useState<SamplingEvaluation | null>(null);
+  const [isResetting, setIsResetting] = useState(false);
+  const [resetToast, setResetToast] = useState<{ success: boolean; text: string } | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget || isResetting) return;
+    setIsResetting(true);
+    try {
+      const res = await resetSamplingEvaluation(resetTarget.id);
+      setResetTarget(null);
+      setResetToast({ success: res.success, text: res.message });
+      setTimeout(() => setResetToast(null), 6000);
+    } finally {
+      setIsResetting(false);
+    }
+  };
 
   const handleDownloadTemplate = () => {
     const activeIndicators = indicators.length > 0 ? indicators : INITIAL_INDICATORS;
@@ -88,19 +113,26 @@ export const HistorySanggahanView: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     setUploading(true);
-    setUploadProgress(0);
+    setUploadProgress(5);
     setUploadStepText('Mempersiapkan upload berkas Excel...');
     setUploadMsg(null);
 
-    const res = await importEvaluationsFromExcel(file, (percent, text) => {
-      setUploadProgress(percent);
-      setUploadStepText(text);
-    });
-
-    setUploading(false);
-    setUploadMsg({ success: res.success, text: res.message });
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    try {
+      const res = await importEvaluationsFromExcel(file, (percent, text) => {
+        setUploadProgress(percent);
+        setUploadStepText(text);
+      });
+      setUploadMsg({ success: res.success, text: res.message });
+    } catch (err: any) {
+      setUploadMsg({
+        success: false,
+        text: err?.message || 'Gagal membaca atau mengimpor berkas Excel.',
+      });
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
     }
   };
 
@@ -137,9 +169,9 @@ export const HistorySanggahanView: React.FC = () => {
     return Array.from(set).sort().reverse();
   }, [roleScopedEvaluations]);
 
-  // Filtered list
+  // Filtered list (ordered newest sampling date & time first, oldest last)
   const filteredList = useMemo(() => {
-    return roleScopedEvaluations.filter((e) => {
+    const filtered = roleScopedEvaluations.filter((e) => {
       if (selectedAgent !== 'all' && e.ticket.namaPetugas !== selectedAgent) return false;
 
       if (selectedMonth !== 'all') {
@@ -169,6 +201,8 @@ export const HistorySanggahanView: React.FC = () => {
 
       return true;
     });
+
+    return sortEvaluationsBySamplingDateDesc(filtered);
   }, [roleScopedEvaluations, selectedAgent, selectedMonth, selectedStatus, searchQuery]);
 
   // Unique agents (strictly scoped by role so Team Leader only sees their team's agents)
@@ -225,8 +259,8 @@ export const HistorySanggahanView: React.FC = () => {
       const scoreMap = new Map(scoreSource.map((s) => [s.indicatorId, s]));
 
       const row: Record<string, string | number> = {
-        'Nomor Tiket': e.nomorTiket,
-        'Tanggal Sampling': e.tanggalSampling,
+        'Nomor Tiket': String(e.nomorTiket ?? ''),
+        'Tanggal Sampling': getSamplingDisplayDateTime(e),
         'Tanggal Tiket': e.ticket.tanggalTiket,
         'Petugas': e.ticket.namaPetugas,
         'Tim Petugas': e.petugasTeam || '-',
@@ -281,6 +315,15 @@ export const HistorySanggahanView: React.FC = () => {
       dataToExport.length > 0
         ? XLSX.utils.json_to_sheet(dataToExport, { header: allHeaders })
         : XLSX.utils.aoa_to_sheet([allHeaders]);
+
+    for (let r = 1; r <= dataToExport.length; r++) {
+      const addr = XLSX.utils.encode_cell({ r, c: 0 });
+      if (worksheet[addr]) {
+        worksheet[addr].t = 's';
+        worksheet[addr].v = String(worksheet[addr].v ?? '');
+        worksheet[addr].z = '@';
+      }
+    }
 
     worksheet['!cols'] = allHeaders.map((h) => ({
       wch: Math.min(45, Math.max(h.length + 2, 14)),
@@ -340,6 +383,25 @@ export const HistorySanggahanView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {resetToast && (
+        <div
+          className={`p-4 rounded-xl border shadow-sm flex items-center justify-between gap-3 animate-in fade-in ${
+            resetToast.success
+              ? 'bg-teal-50 border-teal-200 text-teal-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            {resetToast.success ? (
+              <CheckCircle2 className="w-5 h-5 text-teal-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+            )}
+            <p className="text-xs font-semibold">{resetToast.text}</p>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -376,10 +438,14 @@ export const HistorySanggahanView: React.FC = () => {
             <button
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
-              className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-50"
+              className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 transition disabled:opacity-60 cursor-pointer"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              {uploading ? 'Mengimpor...' : 'Upload Excel History & Nilai'}
+              {uploading ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+              )}
+              {uploading ? `Mengimpor (${uploadProgress}%)...` : 'Upload Excel History & Nilai'}
             </button>
             <button
               onClick={handleExportExcel}
@@ -395,15 +461,15 @@ export const HistorySanggahanView: React.FC = () => {
           <div className="mt-3 p-4 bg-teal-50 border border-teal-200 rounded-xl space-y-2">
             <div className="flex items-center justify-between text-xs font-bold text-teal-900">
               <span className="flex items-center gap-2">
-                <FileSpreadsheet className="w-4 h-4 animate-spin text-teal-600" />
+                <RefreshCw className="w-4 h-4 animate-spin text-teal-600" />
                 {uploadStepText || 'Memproses berkas Excel...'}
               </span>
               <span>{uploadProgress}%</span>
             </div>
             <div className="w-full bg-teal-200 rounded-full h-2 overflow-hidden">
               <div
-                className="bg-teal-600 h-2 rounded-full transition-all duration-300"
-                style={{ width: `${uploadProgress}%` }}
+                className="bg-teal-600 h-2 rounded-full transition-all duration-200"
+                style={{ width: `${Math.max(4, uploadProgress)}%` }}
               ></div>
             </div>
           </div>
@@ -500,6 +566,11 @@ export const HistorySanggahanView: React.FC = () => {
             const isExpanded = expandedId === item.id;
             const hasRebuttal = Boolean(item.sanggahan);
             const scoreChanged = item.nilaiFinal !== item.nilaiAwal;
+            const orderNumber = (currentPage - 1) * itemsPerPage + idx + 1;
+            const samplingDateTimeJakarta = getSamplingDateMinuteDisplay(item);
+            const samplingDateOnly = /^\d{4}-\d{2}-\d{2}/.test(samplingDateTimeJakarta)
+              ? samplingDateTimeJakarta.slice(0, 10)
+              : samplingDateTimeJakarta.split(/[T\s]/)[0] || samplingDateTimeJakarta;
 
             return (
               <div
@@ -510,13 +581,19 @@ export const HistorySanggahanView: React.FC = () => {
                 <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2.5">
+                      <span
+                        className="inline-flex items-center justify-center px-2 py-0.5 rounded bg-teal-700 text-white text-[11px] font-bold tabular-nums"
+                        title={`Urutan #${orderNumber} (terbaru ke terlama)`}
+                      >
+                        #{orderNumber}
+                      </span>
                       <span className="font-mono text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                         {item.nomorTiket}
                       </span>
                       {getStatusBadge(item)}
                       <span className="text-xs text-slate-400">·</span>
                       <span className="text-xs text-slate-500">
-                        Sampling: {item.tanggalSampling}
+                        Sampling: {samplingDateOnly}
                       </span>
                     </div>
 
@@ -581,17 +658,42 @@ export const HistorySanggahanView: React.FC = () => {
                       </div>
                     </div>
 
-                    <button
-                      onClick={() => toggleExpand(item.id)}
-                      className="p-2 rounded-lg hover:bg-slate-100 text-slate-600 transition flex items-center gap-1 text-xs font-semibold"
-                    >
-                      <span>{isExpanded ? 'Tutup Detail' : 'Jejak Audit'}</span>
-                      {isExpanded ? (
-                        <ChevronUp className="w-4 h-4 text-slate-400" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-slate-400" />
-                      )}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => toggleExpand(item.id)}
+                        className="p-2 rounded-lg hover:bg-slate-100 text-slate-600 transition flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                      >
+                        <span>{isExpanded ? 'Tutup Detail' : 'Jejak Audit'}</span>
+                        {isExpanded ? (
+                          <ChevronUp className="w-4 h-4 text-slate-400" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-slate-400" />
+                        )}
+                      </button>
+
+                      {(() => {
+                        const resetEligibility = getResetSamplingEligibility(item, calibrations);
+                        return (
+                          <button
+                            type="button"
+                            disabled={!resetEligibility.canReset}
+                            onClick={() => {
+                              if (resetEligibility.canReset) setResetTarget(item);
+                            }}
+                            title={resetEligibility.reason}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition flex items-center gap-1.5 ${
+                              resetEligibility.canReset
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer'
+                                : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+                            }`}
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Reset
+                          </button>
+                        );
+                      })()}
+                    </div>
                   </div>
                 </div>
 
@@ -745,6 +847,15 @@ export const HistorySanggahanView: React.FC = () => {
           )}
         </div>
       )}
+
+      <ResetSamplingModal
+        target={resetTarget}
+        isResetting={isResetting}
+        onClose={() => {
+          if (!isResetting) setResetTarget(null);
+        }}
+        onConfirm={handleConfirmReset}
+      />
     </div>
   );
 };

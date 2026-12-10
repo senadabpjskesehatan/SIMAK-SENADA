@@ -32,6 +32,23 @@ export function normalizeColumnKey(header: string): string {
     return 'tanggalTiket';
   }
 
+  // 2b. Interaksi (placed before kategori so "Jenis Interaksi" maps to interaksi)
+  if (
+    clean === 'interaksi' ||
+    clean === 'interkasi' ||
+    ((clean.includes('interaksi') || clean.includes('interkasi')) &&
+      !clean.includes('tanggal') &&
+      !clean.includes('tgl')) ||
+    clean === 'kanal' ||
+    clean === 'channel' ||
+    clean === 'kanalinteraksi' ||
+    clean === 'mediainteraksi' ||
+    clean === 'saluran' ||
+    clean === 'sumberinteraksi'
+  ) {
+    return 'interaksi';
+  }
+
   // 3. Kategori (Informasi, Permintaan, Pengaduan)
   if (
     clean === 'kategori' || clean === 'category' || clean === 'kategoritiket' || clean === 'kategorilayanan' ||
@@ -89,11 +106,7 @@ export function normalizeColumnKey(header: string): string {
   }
 
   // 8. Rating / Kepuasan
-  if (
-    clean.includes('rating') || clean.includes('skor') || clean.includes('kepuasan') ||
-    clean.includes('bintang') || clean.includes('star') || clean.includes('csat') ||
-    clean === 'nilaikepuasan' || clean === 'score' || clean === 'nilai' || clean === 'poin'
-  ) {
+  if (getRatingHeaderPriority(header) > 0) {
     return 'rating';
   }
 
@@ -110,6 +123,74 @@ export function normalizeColumnKey(header: string): string {
   }
 
   return clean;
+}
+
+/**
+ * Extracts 2D rows from a SheetJS worksheet while preserving display text (cell.w)
+ * for non-date cells so trailing zeros after dots/commas (e.g. "123.10", "123,40")
+ * and leading zeros in ticket numbers are never stripped, while keeping numeric serial
+ * values for date-formatted cells.
+ */
+export function sheetToRowsPreservingText(
+  sheet: XLSX.WorkSheet,
+  options?: { blankrows?: boolean }
+): any[][] {
+  const cellMap = new Map<string, any>();
+  let maxR = -1;
+  let maxC = -1;
+
+  for (const key of Object.keys(sheet)) {
+    if (key.startsWith('!')) continue;
+    const cell = sheet[key];
+    if (!cell) continue;
+    const decoded = XLSX.utils.decode_cell(key);
+    if (decoded.r > maxR) maxR = decoded.r;
+    if (decoded.c > maxC) maxC = decoded.c;
+
+    let value: any = '';
+    if (cell.t === 's' || cell.t === 'str') {
+      value = String(cell.v ?? cell.w ?? '');
+    } else if (cell.t === 'd') {
+      value = cell.v;
+    } else if (cell.t === 'n') {
+      const isDateFmt = cell.z ? XLSX.SSF.is_date(String(cell.z)) : false;
+      if (isDateFmt) {
+        value = cell.v;
+      } else {
+        let formatted = cell.w !== undefined && cell.w !== '' ? String(cell.w) : '';
+        if (!formatted && cell.z && String(cell.z) !== 'General') {
+          try {
+            formatted = XLSX.SSF.format(String(cell.z), cell.v);
+          } catch {
+            formatted = '';
+          }
+        }
+        value = formatted !== '' ? formatted : String(cell.v);
+      }
+    } else {
+      value = cell.w !== undefined && cell.w !== '' ? String(cell.w) : String(cell.v ?? '');
+    }
+    cellMap.set(`${decoded.r}:${decoded.c}`, value);
+  }
+
+  if (maxR < 0 || maxC < 0) return [];
+
+  const rows: any[][] = [];
+  for (let r = 0; r <= maxR; r++) {
+    const row: any[] = [];
+    let hasContent = false;
+    for (let c = 0; c <= maxC; c++) {
+      const val = cellMap.has(`${r}:${c}`) ? cellMap.get(`${r}:${c}`) : '';
+      if (val !== '' && val !== undefined && val !== null) {
+        hasContent = true;
+      }
+      row.push(val);
+    }
+    if (hasContent || options?.blankrows === true) {
+      rows.push(row);
+    }
+  }
+  return rows;
 }
 
 /**
@@ -168,19 +249,166 @@ export function normalizeDate(val: any): string {
 }
 
 /**
- * Normalizes rating value to integer 1-5
+ * Scores how likely a column header represents the participant satisfaction Rating column.
+ * Higher score wins so secondary/indicator columns (e.g. "Edukasi Rating", "Nilai", "Status Rating")
+ * never overwrite the actual Rating column.
  */
-export function normalizeRating(val: any): number {
-  if (val === undefined || val === null || val === '') return 5;
+export function getRatingHeaderPriority(header: string): number {
+  if (!header || typeof header !== 'string') return 0;
+  const clean = header.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!clean) return 0;
+
+  // Exclude unrelated columns that contain "rating" or "nilai"
+  if (
+    clean.includes('edukasirating') ||
+    clean.includes('tanggalrating') ||
+    clean.includes('tglrating') ||
+    clean.includes('wakturating') ||
+    clean.includes('kategorirating') ||
+    clean.includes('statusrating') ||
+    clean.includes('keteranganrating') ||
+    clean.includes('catatanrating') ||
+    clean.includes('nilaiawal') ||
+    clean.includes('nilaiakhir') ||
+    clean.includes('nilaifinal') ||
+    clean.includes('nilaikalibrasi')
+  ) {
+    return 0;
+  }
+
+  if (clean === 'rating') return 100;
+  if (
+    clean === 'ratingkepuasan' ||
+    clean === 'ratingpeserta' ||
+    clean === 'ratingpelayanan' ||
+    clean === 'ratinglayanan' ||
+    clean === 'nilaikepuasan' ||
+    clean === 'skorkepuasan' ||
+    clean === 'nilairating' ||
+    clean === 'skorrating'
+  ) {
+    return 95;
+  }
+  if (
+    clean.includes('rating') ||
+    clean.includes('csat') ||
+    clean.includes('bintang') ||
+    clean.includes('star')
+  ) {
+    return 85;
+  }
+  if (
+    clean.includes('kepuasan') ||
+    clean === 'rate' ||
+    clean.includes('ratekepuasan') ||
+    clean.includes('ratelayanan')
+  ) {
+    return 75;
+  }
+  if (
+    clean === 'survei' ||
+    clean === 'survey' ||
+    clean === 'hasilsurvei' ||
+    clean === 'hasilsurvey' ||
+    clean === 'penilaian' ||
+    clean === 'penilaianpeserta' ||
+    clean === 'skalakepuasan'
+  ) {
+    return 60;
+  }
+  if (clean === 'skor' || clean === 'score' || clean === 'nilai' || clean === 'poin') {
+    return 40;
+  }
+  return 0;
+}
+
+/**
+ * Scores how likely a column header represents the Ticket Number column so a generic
+ * row-index column ("No", "Nomor") never overwrites "Nomor Tiket" / "No Tiket".
+ */
+export function getTicketNumberHeaderPriority(header: string): number {
+  if (!header || typeof header !== 'string') return 0;
+  const clean = header.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!clean) return 0;
+
+  if (clean === 'nomortiket' || clean === 'notiket' || clean === 'nomorticket' || clean === 'noticket') {
+    return 100;
+  }
+  if (
+    clean === 'kodetiket' ||
+    clean === 'ticketno' ||
+    clean === 'ticketnumber' ||
+    clean === 'ticketid' ||
+    clean === 'idtiket' ||
+    clean === 'notkt'
+  ) {
+    return 95;
+  }
+  if (
+    clean.includes('nomor') &&
+    (clean.includes('tiket') || clean.includes('ticket') || clean.includes('lapor') || clean.includes('aduan'))
+  ) {
+    return 90;
+  }
+  if (
+    clean === 'nopendaftaran' ||
+    clean === 'idpengaduan' ||
+    clean === 'kodelayanan' ||
+    clean === 'nolaporan' ||
+    clean === 'nopengaduan' ||
+    clean === 'tiket' ||
+    clean === 'tkt'
+  ) {
+    return 80;
+  }
+  if (clean === 'id') return 40;
+  if (clean === 'no' || clean === 'nomor') return 20;
+  return 0;
+}
+
+/**
+ * Preserves ticket number strictly as text (never coercing to number),
+ * stripping optional Excel formula-text wrapper ="..." if present.
+ */
+export function cleanTicketNumberText(val: any): string {
+  if (val === undefined || val === null) return '';
+  let str = String(val).trim();
+  const excelFormulaMatch = str.match(/^="([\s\S]*)"$/);
+  if (excelFormulaMatch) {
+    str = excelFormulaMatch[1].trim();
+  }
+  return str;
+}
+
+/**
+ * Normalizes rating value to 1-5, returning null when 0, empty, or invalid
+ * so unrated (0) rows stay null/empty (never coerced to 1) and are excluded from averages.
+ */
+export function normalizeRating(val: any): number | null {
+  if (val === undefined || val === null) return null;
   if (typeof val === 'number') {
-    return Math.min(5, Math.max(1, Math.round(val)));
+    if (isNaN(val) || val < 1 || val > 5) return null;
+    return Math.round(val * 10) / 10;
   }
-  const cleanStr = String(val).replace(/[^0-9.]/g, '');
-  const parsed = parseFloat(cleanStr);
-  if (!isNaN(parsed) && parsed >= 1) {
-    return Math.min(5, Math.max(1, Math.round(parsed)));
+  const trimmed = String(val).trim();
+  if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'null') return null;
+
+  // Ignore date-like strings so dates never accidentally parse as ratings
+  if (/^\d{1,4}[/-]\d{1,2}[/-]\d{2,4}/.test(trimmed)) return null;
+
+  // Support star glyph formats such as "★★★★★" or "⭐⭐⭐⭐"
+  const starMatches = trimmed.match(/[★⭐]/g);
+  if (starMatches && !/[0-9]/.test(trimmed)) {
+    return Math.min(5, starMatches.length);
   }
-  return 5;
+
+  const match = trimmed.replace(',', '.').match(/([0-9]+(?:\.[0-9]+)?)/);
+  if (!match) return null;
+  const parsed = parseFloat(match[1]);
+  if (!isNaN(parsed) && parsed >= 1 && parsed <= 5) {
+    return Math.round(parsed * 10) / 10;
+  }
+  return null;
 }
 
 /**
@@ -234,19 +462,22 @@ export function cleanCategory(val: any): string {
  * appends an index suffix to guarantee uniqueness.
  */
 export function ensureUniqueTicketNumbers(tickets: Ticket[]): Ticket[] {
-  const seen = new Map<string, number>();
-  return tickets.map((t, idx) => {
-    let num = String(t.nomorTiket || '').trim();
+  const seen = new Set<string>();
+  const result: Ticket[] = [];
+  for (let idx = 0; idx < tickets.length; idx++) {
+    const t = tickets[idx];
+    let num = String(t.nomorTiket ?? '').trim();
     if (!num) {
-      num = `TKT-${new Date().getFullYear()}-${String(idx + 1).padStart(4, '0')}`;
+      num = `TKT-${new Date().getFullYear()}-${String(result.length + 1).padStart(4, '0')}`;
     }
-    const count = seen.get(num) || 0;
-    seen.set(num, count + 1);
-    if (count > 0) {
-      num = `${num}-${count + 1}`;
+    const norm = num.toLowerCase();
+    if (seen.has(norm)) {
+      continue;
     }
-    return { ...t, nomorTiket: num };
-  });
+    seen.add(norm);
+    result.push({ ...t, nomorTiket: num });
+  }
+  return result;
 }
 
 /**
@@ -266,10 +497,10 @@ export async function rowsToTickets(
   let maxMatchedKeys = 0;
   const standardKeySet = new Set([
     'nomorTiket', 'tanggalTiket', 'kategori', 'pokokMasalah', 'topikMasalah',
-    'isiKeluhan', 'isiJawaban', 'rating', 'namaPetugas'
+    'isiKeluhan', 'isiJawaban', 'rating', 'namaPetugas', 'interaksi'
   ]);
 
-  for (let r = 0; r < Math.min(6, rows.length); r++) {
+  for (let r = 0; r < Math.min(10, rows.length); r++) {
     const candidateHeaders = (rows[r] || []).map((h) => String(h || '').trim());
     const matched = candidateHeaders.map(normalizeColumnKey).filter((k) => standardKeySet.has(k));
     if (matched.length > maxMatchedKeys) {
@@ -280,8 +511,30 @@ export async function rowsToTickets(
 
   // If no headers matched and rows.length === 1, treat row 0 as data
   const useHeaderRow = maxMatchedKeys > 0 || rows.length > 1;
-  const rawHeaders = useHeaderRow ? (rows[headerRowIndex] || []).map((h) => String(h || '').trim()) : ['Nomor Tiket', 'Tanggal', 'Kategori', 'Pokok Masalah', 'Topik', 'Keluhan', 'Jawaban', 'Rating', 'Petugas'];
+  const rawHeaders = useHeaderRow ? (rows[headerRowIndex] || []).map((h) => String(h || '').trim()) : ['Nomor Tiket', 'Tanggal', 'Kategori', 'Pokok Masalah', 'Topik', 'Keluhan', 'Jawaban', 'Rating', 'Petugas', 'Interaksi'];
   const mappedKeys = rawHeaders.map(normalizeColumnKey);
+
+  // Pick the single highest-priority ticket number column index so "No" never overwrites "Nomor Tiket"
+  let bestTicketNoColIdx = -1;
+  let bestTicketNoPriority = 0;
+  rawHeaders.forEach((h, idx) => {
+    const prio = getTicketNumberHeaderPriority(h);
+    if (prio > bestTicketNoPriority) {
+      bestTicketNoPriority = prio;
+      bestTicketNoColIdx = idx;
+    }
+  });
+
+  // Pick the single highest-priority rating column index so unrelated/duplicate columns never overwrite it
+  let bestRatingColIdx = -1;
+  let bestRatingPriority = 0;
+  rawHeaders.forEach((h, idx) => {
+    const prio = getRatingHeaderPriority(h);
+    if (prio > bestRatingPriority) {
+      bestRatingPriority = prio;
+      bestRatingColIdx = idx;
+    }
+  });
 
   const tickets: Ticket[] = [];
   const startRow = useHeaderRow && maxMatchedKeys > 0 ? headerRowIndex + 1 : 0;
@@ -305,7 +558,9 @@ export async function rowsToTickets(
       const val = row[idx];
 
       if (key === 'nomorTiket') {
-        item.nomorTiket = String(val || '').trim();
+        if (bestTicketNoColIdx === -1 || idx === bestTicketNoColIdx) {
+          item.nomorTiket = cleanTicketNumberText(val);
+        }
       } else if (key === 'tanggalTiket') {
         item.tanggalTiket = normalizeDate(val);
       } else if (key === 'kategori') {
@@ -319,22 +574,37 @@ export async function rowsToTickets(
       } else if (key === 'isiJawaban') {
         item.isiJawaban = String(val || '').trim();
       } else if (key === 'rating') {
-        item.rating = normalizeRating(val);
+        if (bestRatingColIdx === -1 || idx === bestRatingColIdx) {
+          item.rating = normalizeRating(val);
+        }
       } else if (key === 'namaPetugas') {
         item.namaPetugas = String(val || '').trim();
+      } else if (key === 'interaksi') {
+        item.interaksi = String(val ?? '').trim();
       }
     });
 
-    // Fallback positional mapping if keys didn't match well or values are empty
-    if (!item.nomorTiket && row[0] !== undefined) item.nomorTiket = String(row[0]).trim();
-    if (!item.tanggalTiket && row[1] !== undefined) item.tanggalTiket = normalizeDate(row[1]);
-    if (!item.kategori && row[2] !== undefined) item.kategori = cleanCategory(row[2]);
-    if (!item.pokokMasalah && row[3] !== undefined) item.pokokMasalah = String(row[3]).trim();
-    if (!item.topikMasalah && row[4] !== undefined) item.topikMasalah = String(row[4]).trim();
-    if (!item.isiKeluhan && row[5] !== undefined) item.isiKeluhan = String(row[5]).trim();
-    if (!item.isiJawaban && row[6] !== undefined) item.isiJawaban = String(row[6]).trim();
-    if (!item.rating && row[7] !== undefined) item.rating = normalizeRating(row[7]);
-    if (!item.namaPetugas && row[8] !== undefined) item.namaPetugas = String(row[8]).trim();
+    if (bestTicketNoColIdx >= 0 && bestTicketNoColIdx < row.length) {
+      item.nomorTiket = cleanTicketNumberText(row[bestTicketNoColIdx]);
+    }
+
+    if (bestRatingColIdx >= 0 && bestRatingColIdx < row.length) {
+      item.rating = normalizeRating(row[bestRatingColIdx]);
+    }
+
+    // Fallback positional mapping ONLY when headers could not be matched (headerless sheet)
+    if (maxMatchedKeys === 0) {
+      if (!item.nomorTiket && row[0] !== undefined) item.nomorTiket = cleanTicketNumberText(row[0]);
+      if (!item.tanggalTiket && row[1] !== undefined) item.tanggalTiket = normalizeDate(row[1]);
+      if (!item.kategori && row[2] !== undefined) item.kategori = cleanCategory(row[2]);
+      if (!item.pokokMasalah && row[3] !== undefined) item.pokokMasalah = String(row[3]).trim();
+      if (!item.topikMasalah && row[4] !== undefined) item.topikMasalah = String(row[4]).trim();
+      if (!item.isiKeluhan && row[5] !== undefined) item.isiKeluhan = String(row[5]).trim();
+      if (!item.isiJawaban && row[6] !== undefined) item.isiJawaban = String(row[6]).trim();
+      if (item.rating === undefined && row[7] !== undefined) item.rating = normalizeRating(row[7]);
+      if (!item.namaPetugas && row[8] !== undefined) item.namaPetugas = String(row[8]).trim();
+      if (item.interaksi === undefined && row[9] !== undefined) item.interaksi = String(row[9] ?? '').trim();
+    }
 
     // Fallback heuristic for text columns
     if (!item.isiKeluhan || !item.isiJawaban) {
@@ -342,6 +612,9 @@ export async function rowsToTickets(
       row.forEach((cell, idx) => {
         const str = String(cell || '').trim();
         const k = mappedKeys[idx];
+        if (k === 'interaksi' || k === 'nomorTiket' || k === 'namaPetugas' || k === 'tanggalTiket' || k === 'rating' || k === 'kategori') {
+          return;
+        }
         if (str.length > 10) {
           textCols.push(str);
         }
@@ -357,15 +630,16 @@ export async function rowsToTickets(
     }
 
     tickets.push({
-      nomorTiket: item.nomorTiket,
+      nomorTiket: String(item.nomorTiket),
       tanggalTiket: item.tanggalTiket || new Date().toISOString().slice(0, 10),
       kategori: cleanCategory(item.kategori || 'Informasi'),
       pokokMasalah: item.pokokMasalah || 'Pelayanan Faskes',
       topikMasalah: item.topikMasalah || 'Layanan Umum',
       isiKeluhan: item.isiKeluhan || 'Pertanyaan/keluhan peserta tercatat dalam baris spreadsheet.',
       isiJawaban: item.isiJawaban || 'Petugas telah memberikan respons penyelesaian kendala peserta.',
-      rating: item.rating ?? 5,
+      rating: item.rating ?? null,
       namaPetugas: item.namaPetugas || 'Petugas Layanan',
+      interaksi: item.interaksi ?? '',
       sampled: false,
     });
   }
@@ -376,7 +650,7 @@ export async function rowsToTickets(
       if (!row || !Array.isArray(row) || row.every(c => c === '' || c == null)) continue;
       const padNum = String(tickets.length + 1).padStart(4, '0');
       tickets.push({
-        nomorTiket: String(row[0] || `TKT-${new Date().getFullYear()}-${padNum}`).trim(),
+        nomorTiket: cleanTicketNumberText(row[0]) || `TKT-${new Date().getFullYear()}-${padNum}`,
         tanggalTiket: normalizeDate(row[1]),
         kategori: cleanCategory(row[2]),
         pokokMasalah: String(row[3] || 'Pelayanan Faskes').trim(),
@@ -385,6 +659,7 @@ export async function rowsToTickets(
         isiJawaban: String(row[6] || 'Penanganan petugas').trim(),
         rating: normalizeRating(row[7]),
         namaPetugas: String(row[8] || 'Petugas Layanan').trim(),
+        interaksi: String(row[9] ?? '').trim(),
         sampled: false,
       });
     }
@@ -420,13 +695,32 @@ export function objectsToTickets(
     if (!item || typeof item !== 'object') continue;
 
     const mapped: Record<string, any> = {};
+    let bestTicketNoKey: string | null = null;
+    let bestTicketNoPrio = 0;
+    let bestRatingKey: string | null = null;
+    let bestRatingPrio = 0;
     for (const [k, v] of Object.entries(item)) {
       const normKey = normalizeColumnKey(k);
-      mapped[normKey] = v;
+      if (normKey === 'nomorTiket') {
+        const tPrio = getTicketNumberHeaderPriority(k);
+        if (tPrio >= bestTicketNoPrio) {
+          bestTicketNoPrio = tPrio;
+          bestTicketNoKey = k;
+          mapped.nomorTiket = v;
+        }
+      } else {
+        mapped[normKey] = v;
+      }
+      const prio = getRatingHeaderPriority(k);
+      if (prio > bestRatingPrio) {
+        bestRatingPrio = prio;
+        bestRatingKey = k;
+      }
     }
 
+    const rawTicketNoVal = bestTicketNoKey ? item[bestTicketNoKey] : (mapped.nomorTiket ?? item.id ?? item.no);
     const nomorTiket =
-      String(mapped.nomorTiket || item.id || item.no || '').trim() ||
+      cleanTicketNumberText(rawTicketNoVal) ||
       `TKT-${new Date().getFullYear()}-${String(tickets.length + 1).padStart(4, '0')}`;
     const isiKeluhan = String(
       mapped.isiKeluhan || item.keluhan || item.pertanyaan || item.pesan || item.uraian || ''
@@ -439,6 +733,11 @@ export function objectsToTickets(
     ).trim();
     const kategori = cleanCategory(mapped.kategori || item.jenis || '');
 
+    const rawRatingVal = bestRatingKey ? item[bestRatingKey] : (mapped.rating ?? item.rating ?? item.skor);
+    const interaksi = String(
+      mapped.interaksi ?? item.interaksi ?? item.interkasi ?? item.kanal ?? item.channel ?? ''
+    ).trim();
+
     tickets.push({
       nomorTiket,
       tanggalTiket: normalizeDate(mapped.tanggalTiket || item.tanggal || item.tgl),
@@ -447,8 +746,9 @@ export function objectsToTickets(
       topikMasalah: String(mapped.topikMasalah || item.topik || 'Layanan Umum').trim(),
       isiKeluhan: isiKeluhan || 'Pertanyaan/keluhan peserta tercatat dalam webservice.',
       isiJawaban: isiJawaban || 'Petugas telah memberikan respons penyelesaian kendala peserta.',
-      rating: normalizeRating(mapped.rating ?? item.rating ?? item.skor),
+      rating: normalizeRating(rawRatingVal),
       namaPetugas: namaPetugas || 'Petugas Layanan',
+      interaksi,
       sampled: false,
     });
   }
@@ -478,7 +778,13 @@ export async function parseGVizResponse(text: string): Promise<{ data: Ticket[];
     const cols = (table.cols || []).map((c: any) => c?.label || c?.id || '');
     const rows: any[][] = [cols];
     for (const r of table.rows || []) {
-      const rowCells = (r?.c || []).map((cell: any) => cell?.f ?? cell?.v ?? '');
+      const rowCells = (r?.c || []).map((cell: any) =>
+        cell?.f !== undefined && cell?.f !== null && cell?.f !== ''
+          ? String(cell.f)
+          : cell?.v !== undefined && cell?.v !== null
+            ? String(cell.v)
+            : ''
+      );
       rows.push(rowCells);
     }
     return await rowsToTickets(rows, 'gviz');
@@ -569,11 +875,12 @@ export async function parseCSV(csvText: string): Promise<{ data: Ticket[]; heade
       const char = trimmed[i];
       const nextChar = trimmed[i + 1];
 
-      if (char === '"') {
+      if (char === '"' && (insideQuotes || currentCell.trim() === '')) {
         if (insideQuotes && nextChar === '"') {
           currentCell += '"';
           i++; // skip next quote
         } else {
+          if (!insideQuotes) currentCell = '';
           insideQuotes = !insideQuotes;
         }
       } else if (char === delimiter && !insideQuotes) {
@@ -606,14 +913,14 @@ export async function parseCSV(csvText: string): Promise<{ data: Ticket[]; heade
       fastResult = await rowsToTickets(rows, 'fast-csv');
     }
 
-    // 4. Also run SheetJS (XLSX) to ensure RFC 4180 multiline cells and complex CSVs are fully captured
+    // 4. Also run SheetJS (XLSX) with raw: true so CSV text like "123.10" or "123,40" keeps trailing zeros intact
     let xlsxResult: { data: Ticket[]; headers: string[]; rawCount: number } | null = null;
     try {
-      const workbook = XLSX.read(trimmed, { type: 'string', raw: false });
+      const workbook = XLSX.read(trimmed, { type: 'string', raw: true });
       const sheetName = workbook.SheetNames[0];
       if (sheetName) {
         const sheet = workbook.Sheets[sheetName];
-        const sheetRows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        const sheetRows: any[][] = sheetToRowsPreservingText(sheet, { blankrows: false });
         if (sheetRows && sheetRows.length >= 2) {
           xlsxResult = await rowsToTickets(sheetRows, 'xlsx-csv');
         }
@@ -622,24 +929,26 @@ export async function parseCSV(csvText: string): Promise<{ data: Ticket[]; heade
       console.warn('XLSX.read CSV error:', xlsxErr);
     }
 
-    // Compare and pick whichever parser captured MORE valid tickets (eliminating any gap)
+    // Prefer pure raw-text fast-csv parser whenever it captured >= rows so ticket strings are never coerced
     const fastCount = fastResult?.data?.length || 0;
     const xlsxCount = xlsxResult?.data?.length || 0;
+    const fastCols = fastResult?.headers?.length || 0;
+    const xlsxCols = xlsxResult?.headers?.length || 0;
 
-    if (xlsxCount >= fastCount && xlsxCount > 0 && xlsxResult) {
-      return xlsxResult;
-    }
-    if (fastCount > 0 && fastResult) {
+    if (fastCount > 0 && fastResult && (fastCount >= xlsxCount || fastCols > xlsxCols)) {
       return fastResult;
+    }
+    if (xlsxCount > 0 && xlsxResult) {
+      return xlsxResult;
     }
   } catch (err) {
     console.warn('CSV parsing exception, attempting SheetJS fallback:', err);
     try {
-      const workbook = XLSX.read(trimmed, { type: 'string', raw: false });
+      const workbook = XLSX.read(trimmed, { type: 'string', raw: true });
       const sheetName = workbook.SheetNames[0];
       if (sheetName) {
         const sheet = workbook.Sheets[sheetName];
-        const sheetRows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        const sheetRows: any[][] = sheetToRowsPreservingText(sheet, { blankrows: false });
         if (sheetRows && sheetRows.length >= 2) {
           return await rowsToTickets(sheetRows, 'xlsx-fallback');
         }
@@ -675,6 +984,8 @@ export async function parseExcelFile(
   const workbook = XLSX.read(arrayBuffer, {
     type: 'array',
     cellDates: false,
+    cellNF: true,
+    cellText: true,
   });
 
   if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
@@ -684,14 +995,14 @@ export async function parseExcelFile(
   // Pick the sheet with the most recognized standard columns/rows
   const standardKeySet = new Set([
     'nomorTiket', 'tanggalTiket', 'kategori', 'pokokMasalah', 'topikMasalah',
-    'isiKeluhan', 'isiJawaban', 'rating', 'namaPetugas'
+    'isiKeluhan', 'isiJawaban', 'rating', 'namaPetugas', 'interaksi'
   ]);
   let chosenSheetName = workbook.SheetNames[0];
   let bestScore = -1;
 
   for (const sName of workbook.SheetNames) {
     const sObj = workbook.Sheets[sName];
-    const sRows: any[][] = XLSX.utils.sheet_to_json(sObj, { header: 1, defval: '', blankrows: false });
+    const sRows: any[][] = sheetToRowsPreservingText(sObj, { blankrows: false });
     if (!sRows || sRows.length < 2) continue;
     let maxMatched = 0;
     for (let r = 0; r < Math.min(6, sRows.length); r++) {
@@ -711,11 +1022,7 @@ export async function parseExcelFile(
   await new Promise((r) => setTimeout(r, 60));
 
   const sheet = workbook.Sheets[chosenSheetName];
-  const rows: any[][] = XLSX.utils.sheet_to_json(sheet, {
-    header: 1,
-    defval: '',
-    blankrows: false,
-  });
+  const rows: any[][] = sheetToRowsPreservingText(sheet, { blankrows: false });
 
   if (
     rows.length >= 2 &&
@@ -730,7 +1037,7 @@ export async function parseExcelFile(
     }
   }
 
-  onProgress?.(85, 'Memetakan 9 kolom standar & menstandarisasi data tiket...');
+  onProgress?.(85, 'Memetakan 10 kolom standar & menstandarisasi data tiket...');
   await new Promise((r) => setTimeout(r, 60));
 
   const result = await rowsToTickets(rows, file.name, (p, t) => onProgress?.(p, t));
@@ -744,12 +1051,12 @@ export async function parseExcelFile(
  */
 export function generateSampleGoogleSheetCSV(): string {
   return [
-    'nomor tiket,tanggal tiket,kategori,pokok masalah,topik masalah,isi keluhan,isi jawaban,rating,nama petugas',
-    'TKT-2025-0001,2025-01-10,Informasi,Pelayanan Faskes,Syarat Pendaftaran Faskes Tingkat Pertama,Peserta menanyakan persyaratan pendaftaran fasilitas kesehatan tingkat pertama bagi peserta baru mandiri.,Petugas menjelaskan berkas persyaratan meliputi KTP dan KK serta memilih faskes terdekat melalui aplikasi Mobile JKN.,5,DINDA MUTIA HIDAYATI',
-    'TKT-2025-0002,2025-01-11,Permintaan,Perubahan Data,Penambahan Anggota Keluarga Bayi Baru Lahir,Peserta mengajukan permohonan pendaftaran bayi baru lahir untuk dimasukkan ke dalam kartu keluarga BPJS Kesehatan.,Petugas memverifikasi surat keterangan lahir dan NIK ibu kandung serta memproses penambahan anggota keluarga.,5,WIDURI PUTRI NINGSIH',
-    'TKT-2025-0003,2025-01-12,Pengaduan,Antrean Faskes,Kendala Antrean Poli Spesialis di Rumah Sakit,Peserta mengeluhkan waktu tunggu antrean poli spesialis penyakit dalam yang melebihi 3 jam tanpa kejelasan.,Petugas segera berkoordinasi dengan petugas BPJS Satu di RS terkait untuk percepatan pemanggilan antrean peserta.,4,PUTRI VADIA DHAMAYANTI',
-    'TKT-2025-0004,2025-01-13,Informasi,Iuran & Pembayaran,Tata Cara Pembayaran Autodebet Bank,Peserta menanyakan cara mengaktifkan autodebet pembayaran iuran BPJS Kesehatan melalui Bank Mandiri.,Petugas memberikan panduan langkah pendaftaran autodebet melalui menu Mobile JKN dan mesin ATM.,5,DINDA MUTIA HIDAYATI',
-    'TKT-2025-0005,2025-01-14,Permintaan,Administrasi Kepesertaan,Perubahan Fasilitas Kesehatan Tingkat Pertama,Peserta mengajukan permohonan pindah Faskes Tingkat Pertama karena telah berpindah domisili tempat tinggal.,Petugas memvalidasi data kepesertaan dan memproses perubahan FKTP yang mulai berlaku per tanggal 1 bulan berikutnya.,5,WIDURI PUTRI NINGSIH',
-    'TKT-2025-0006,2025-01-15,Pengaduan,Klaim & Biaya,Tagihan Iur Biaya Tambahan Obat di Rumah Sakit,Peserta rawat inap mengeluhkan diminta membeli obat di luar rumah sakit padahal masuk dalam plafon JKN.,Petugas melakukan konfirmasi ke instalasi farmasi rumah sakit dan memastikan obat dijamin penuh tanpa iur biaya.,4,PUTRI VADIA DHAMAYANTI',
+    'nomor tiket,tanggal tiket,kategori,pokok masalah,topik masalah,isi keluhan,isi jawaban,rating,nama petugas,interaksi',
+    'TKT-2025-0001,2025-01-10,Informasi,Pelayanan Faskes,Syarat Pendaftaran Faskes Tingkat Pertama,Peserta menanyakan persyaratan pendaftaran fasilitas kesehatan tingkat pertama bagi peserta baru mandiri.,Petugas menjelaskan berkas persyaratan meliputi KTP dan KK serta memilih faskes terdekat melalui aplikasi Mobile JKN.,5,DINDA MUTIA HIDAYATI,Mobile JKN',
+    'TKT-2025-0002,2025-01-11,Permintaan,Perubahan Data,Penambahan Anggota Keluarga Bayi Baru Lahir,Peserta mengajukan permohonan pendaftaran bayi baru lahir untuk dimasukkan ke dalam kartu keluarga BPJS Kesehatan.,Petugas memverifikasi surat keterangan lahir dan NIK ibu kandung serta memproses penambahan anggota keluarga.,5,WIDURI PUTRI NINGSIH,WhatsApp',
+    'TKT-2025-0003,2025-01-12,Pengaduan,Antrean Faskes,Kendala Antrean Poli Spesialis di Rumah Sakit,Peserta mengeluhkan waktu tunggu antrean poli spesialis penyakit dalam yang melebihi 3 jam tanpa kejelasan.,Petugas segera berkoordinasi dengan petugas BPJS Satu di RS terkait untuk percepatan pemanggilan antrean peserta.,4,PUTRI VADIA DHAMAYANTI,Telepon',
+    'TKT-2025-0004,2025-01-13,Informasi,Iuran & Pembayaran,Tata Cara Pembayaran Autodebet Bank,Peserta menanyakan cara mengaktifkan autodebet pembayaran iuran BPJS Kesehatan melalui Bank Mandiri.,Petugas memberikan panduan langkah pendaftaran autodebet melalui menu Mobile JKN dan mesin ATM.,5,DINDA MUTIA HIDAYATI,Live Chat',
+    'TKT-2025-0005,2025-01-14,Permintaan,Administrasi Kepesertaan,Perubahan Fasilitas Kesehatan Tingkat Pertama,Peserta mengajukan permohonan pindah Faskes Tingkat Pertama karena telah berpindah domisili tempat tinggal.,Petugas memvalidasi data kepesertaan dan memproses perubahan FKTP yang mulai berlaku per tanggal 1 bulan berikutnya.,5,WIDURI PUTRI NINGSIH,WhatsApp',
+    'TKT-2025-0006,2025-01-15,Pengaduan,Klaim & Biaya,Tagihan Iur Biaya Tambahan Obat di Rumah Sakit,Peserta rawat inap mengeluhkan diminta membeli obat di luar rumah sakit padahal masuk dalam plafon JKN.,Petugas melakukan konfirmasi ke instalasi farmasi rumah sakit dan memastikan obat dijamin penuh tanpa iur biaya.,4,PUTRI VADIA DHAMAYANTI,Email',
   ].join('\n');
 }

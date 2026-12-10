@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { formatJakartaTime } from './utils/dateUtils';
+import { formatJakartaTime, isRebuttalDeadlinePassedJakarta } from './utils/dateUtils';
 import {
   User,
   Indicator,
@@ -10,6 +10,10 @@ import {
   GoogleSheetConfig,
 } from './types';
 import { INITIAL_USERS, INITIAL_INDICATORS } from './data/mockData';
+import {
+  deduplicateEvaluationsByTicketNumber,
+  deduplicateTicketsPrioritizingSampled,
+} from './utils/ticketDedupeUtils';
 
 export interface ServerDatabase {
   version: number;
@@ -20,6 +24,7 @@ export interface ServerDatabase {
   evaluations: SamplingEvaluation[];
   calibrations: CalibrationRecord[];
   sheetConfig: GoogleSheetConfig;
+  deletedEvaluationIds?: string[];
 }
 
 const DB_DIR = (() => {
@@ -64,21 +69,41 @@ export function loadServerDb(): ServerDatabase {
       const raw = fs.readFileSync(DB_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        const rawTickets = Array.isArray(parsed.tickets) ? parsed.tickets : [];
+        const rawEvals = Array.isArray(parsed.evaluations) ? parsed.evaluations : [];
+        const deletedSet = new Set<string>(
+          Array.isArray(parsed.deletedEvaluationIds) ? parsed.deletedEvaluationIds : []
+        );
+        const evalDedupe = deduplicateEvaluationsByTicketNumber(rawEvals, deletedSet);
+        const ticketDedupe = deduplicateTicketsPrioritizingSampled(
+          rawTickets,
+          evalDedupe.evaluations,
+          deletedSet
+        );
+        const baseCfg = parsed.sheetConfig || {
+          url: '',
+          autoSync: false,
+          totalSyncedRows: 0,
+          status: 'idle',
+        };
         memoryDb = {
           version: typeof parsed.version === 'number' ? parsed.version : 1,
           lastUpdated: parsed.lastUpdated || formatJakartaTime(new Date()),
           users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : INITIAL_USERS,
           indicators: Array.isArray(parsed.indicators) && parsed.indicators.length > 0 ? parsed.indicators : INITIAL_INDICATORS,
-          tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
-          evaluations: Array.isArray(parsed.evaluations) ? parsed.evaluations : [],
+          tickets: ticketDedupe.tickets,
+          evaluations: evalDedupe.evaluations,
           calibrations: Array.isArray(parsed.calibrations) ? parsed.calibrations : [],
-          sheetConfig: parsed.sheetConfig || {
-            url: '',
-            autoSync: false,
-            totalSyncedRows: 0,
-            status: 'idle',
+          sheetConfig: {
+            ...baseCfg,
+            totalSyncedRows: ticketDedupe.tickets.length,
+            totalEvaluations: evalDedupe.evaluations.length,
           },
+          deletedEvaluationIds: Array.from(deletedSet),
         };
+        if (ticketDedupe.removedCount > 0 || evalDedupe.removedCount > 0) {
+          saveServerDb(memoryDb);
+        }
         return memoryDb;
       }
     } catch (err) {
@@ -137,100 +162,133 @@ export function syncTicketsInDb(
   sheetUrl?: string
 ): { tickets: Ticket[]; addedCount: number; totalCount: number; message: string } {
   const db = loadServerDb();
+  const normKey = (no: unknown) => String(no ?? '').trim().toLowerCase();
 
   // Create set of tickets that have already been sampled
   const sampledSet = new Set<string>();
   const evalMap = new Map<string, string>();
   db.evaluations.forEach((e) => {
-    const num = String(e.nomorTiket || '').trim();
+    const num = normKey(e.nomorTiket);
     if (num) {
       sampledSet.add(num);
       evalMap.set(num, e.id);
     }
   });
 
-  // Preserve existing sampled tickets
+  const sanitizeRating = (val: unknown): number | null => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = typeof val === 'number' ? val : Number(String(val).replace(',', '.').trim());
+    if (Number.isNaN(num) || num < 1 || num > 5) return null;
+    return Math.round(num * 10) / 10;
+  };
+
+  // Deduplicate existing tickets strictly by normalized nomorTiket (prefer sampled record)
   const existingSampledTickets: Ticket[] = [];
   const existingTicketMap = new Map<string, Ticket>();
+  const dedupedExisting: Ticket[] = [];
 
   db.tickets.forEach((t) => {
-    const key = `${String(t.nomorTiket || '').trim()}__${String(t.tanggalTiket || '').trim()}`;
-    existingTicketMap.set(key, t);
-    if (t.sampled || sampledSet.has(String(t.nomorTiket || '').trim())) {
-      existingSampledTickets.push({
-        ...t,
-        sampled: true,
-        samplingId: t.samplingId || evalMap.get(String(t.nomorTiket || '').trim()),
-      });
+    const key = normKey(t.nomorTiket);
+    if (!key) return;
+    const isSampled = Boolean(t.sampled) || sampledSet.has(key);
+    const normalizedTicket: Ticket = {
+      ...t,
+      nomorTiket: String(t.nomorTiket ?? '').trim(),
+      rating: sanitizeRating(t.rating),
+      sampled: isSampled,
+      samplingId: t.samplingId || (isSampled ? evalMap.get(key) : undefined),
+    };
+    const prev = existingTicketMap.get(key);
+    if (!prev) {
+      existingTicketMap.set(key, normalizedTicket);
+      dedupedExisting.push(normalizedTicket);
+    } else if (!prev.sampled && normalizedTicket.sampled) {
+      existingTicketMap.set(key, normalizedTicket);
+      const idx = dedupedExisting.findIndex((x) => normKey(x.nomorTiket) === key);
+      if (idx !== -1) dedupedExisting[idx] = normalizedTicket;
     }
+  });
+
+  dedupedExisting.forEach((t) => {
+    if (t.sampled) existingSampledTickets.push(t);
   });
 
   let finalTickets: Ticket[] = [];
   let addedCount = 0;
 
   if (mode === 'append_data') {
-    // Mode Tambah/Update Data: Add new tickets, update existing ones without deleting anything
-    finalTickets = [...db.tickets];
+    // Mode Tambah/Sinkron Ulang: Add only genuinely new nomorTiket, never duplicate existing nomorTiket
+    finalTickets = [...dedupedExisting];
     for (const inc of incomingTickets) {
-      const key = `${String(inc.nomorTiket || '').trim()}__${String(inc.tanggalTiket || '').trim()}`;
+      const key = normKey(inc.nomorTiket);
+      if (!key) continue;
       if (!existingTicketMap.has(key)) {
-        // Add new
-        const num = String(inc.nomorTiket || '').trim();
-        const isSampled = sampledSet.has(num);
+        const isSampled = sampledSet.has(key);
         const ticketToAdd: Ticket = {
           ...inc,
+          nomorTiket: String(inc.nomorTiket ?? '').trim(),
+          rating: sanitizeRating(inc.rating),
           sampled: isSampled,
-          samplingId: isSampled ? evalMap.get(num) : undefined,
+          samplingId: isSampled ? evalMap.get(key) : undefined,
         };
         finalTickets.push(ticketToAdd);
         existingTicketMap.set(key, ticketToAdd);
         addedCount++;
       } else {
-        // Update existing (preserving sampled status)
-        const index = finalTickets.findIndex(t => `${String(t.nomorTiket || '').trim()}__${String(t.tanggalTiket || '').trim()}` === key);
+        const index = finalTickets.findIndex((t) => normKey(t.nomorTiket) === key);
         if (index !== -1) {
-            const existing = finalTickets[index];
-            finalTickets[index] = {
-                ...existing,
-                ...inc,
-                sampled: existing.sampled,
-                samplingId: existing.samplingId
-            };
+          const existing = finalTickets[index];
+          const isSampled = Boolean(existing.sampled) || sampledSet.has(key);
+          finalTickets[index] = {
+            ...existing,
+            ...(existing.interaksi === undefined && inc.interaksi ? { interaksi: inc.interaksi } : {}),
+            sampled: isSampled,
+            samplingId: existing.samplingId || (isSampled ? evalMap.get(key) : undefined),
+          };
         }
       }
     }
   } else {
-    // Mode Gunakan Data: Replace unsampled tickets with new data, keep all sampled tickets
+    // Mode Gunakan Data: Replace unsampled tickets with new data, keep all sampled tickets verbatim, deduplicate by nomorTiket
     const sampledTicketNumberMap = new Map<string, Ticket>();
     existingSampledTickets.forEach((t) => {
-      sampledTicketNumberMap.set(String(t.nomorTiket || '').trim(), t);
+      sampledTicketNumberMap.set(normKey(t.nomorTiket), t);
     });
 
     const incomingMap = new Map<string, Ticket>();
     for (const inc of incomingTickets) {
-      const num = String(inc.nomorTiket || '').trim();
-      const isSampled = sampledSet.has(num) || sampledTicketNumberMap.has(num);
-      const existingSampled = sampledTicketNumberMap.get(num);
+      const key = normKey(inc.nomorTiket);
+      if (!key || incomingMap.has(key)) continue;
+      const existingSampled = sampledTicketNumberMap.get(key);
+      const isSampled = sampledSet.has(key) || Boolean(existingSampled);
 
-      const processedTicket: Ticket = {
-        ...inc,
-        sampled: isSampled,
-        samplingId: isSampled ? (existingSampled?.samplingId || evalMap.get(num)) : undefined,
-      };
+      const processedTicket: Ticket = existingSampled
+        ? {
+            ...existingSampled,
+            ...(existingSampled.interaksi === undefined && inc.interaksi ? { interaksi: inc.interaksi } : {}),
+            sampled: true,
+            samplingId: existingSampled.samplingId || evalMap.get(key),
+          }
+        : {
+            ...inc,
+            nomorTiket: String(inc.nomorTiket ?? '').trim(),
+            rating: sanitizeRating(inc.rating),
+            sampled: isSampled,
+            samplingId: isSampled ? evalMap.get(key) : undefined,
+          };
 
-      const key = `${num}__${String(inc.tanggalTiket || '').trim()}`;
       incomingMap.set(key, processedTicket);
     }
 
     // Merge: All incoming tickets + any sampled tickets not present in incoming
     finalTickets = Array.from(incomingMap.values());
     for (const sTicket of existingSampledTickets) {
-      const key = `${String(sTicket.nomorTiket || '').trim()}__${String(sTicket.tanggalTiket || '').trim()}`;
+      const key = normKey(sTicket.nomorTiket);
       if (!incomingMap.has(key)) {
         finalTickets.unshift(sTicket);
       }
     }
-    addedCount = incomingTickets.length;
+    addedCount = finalTickets.length;
   }
 
   // Update sheetConfig
@@ -463,11 +521,112 @@ export function deleteEvaluationsByPeriodInDb(period: string): {
     return t;
   });
 
+  const mergedDeleted = new Set([
+    ...(Array.isArray(db.deletedEvaluationIds) ? db.deletedEvaluationIds : []),
+    ...Array.from(deleteIds),
+  ]);
+  db.deletedEvaluationIds = Array.from(mergedDeleted).slice(-300);
+
   saveServerDb(db);
   return {
     count: toDelete.length,
     db,
     message: `Berhasil menghapus ${toDelete.length} data evaluasi untuk periode ${period === 'all' ? 'Semua' : period}.`,
+  };
+}
+
+/**
+ * Reset a single sampling evaluation so the ticket returns to unsampled state across all users.
+ * Enforces restrictions: cannot reset if calibrated, rebuttal window has ended, or final rebuttal decision exists.
+ */
+export function resetEvaluationInDb(evaluationId: string): {
+  success: boolean;
+  db: ServerDatabase;
+  message: string;
+} {
+  const db = loadServerDb();
+  const target = db.evaluations.find((e) => e.id === evaluationId);
+
+  if (!target) {
+    return {
+      success: false,
+      db,
+      message: 'Data hasil sampling tidak ditemukan atau sudah direset sebelumnya.',
+    };
+  }
+
+  const normalizedTicketNo = String(target.nomorTiket || '').trim().toLowerCase();
+  const isCalibrated =
+    Boolean(target.isCalibrated) ||
+    Boolean(target.calibrationId) ||
+    Boolean(target.calibratedBy) ||
+    db.calibrations.some(
+      (c) =>
+        c.samplingEvaluationId === target.id ||
+        (normalizedTicketNo !== '' && String(c.nomorTiket || '').trim().toLowerCase() === normalizedTicketNo)
+    );
+
+  if (isCalibrated) {
+    return {
+      success: false,
+      db,
+      message: `Tiket ${target.nomorTiket} sudah dikalibrasi sehingga tidak dapat direset.`,
+    };
+  }
+
+  const deadlineRef = target.rebuttalBaseDate || target.tanggalSampling;
+  const deadlinePassed = isRebuttalDeadlinePassedJakarta(deadlineRef);
+  const isRebuttalFinishedOrDecided =
+    target.status === 'KEPUTUSAN_AKHIR' ||
+    Boolean(target.keputusanAkhir) ||
+    target.status === 'SELESAI_DITERIMA' ||
+    deadlinePassed;
+
+  if (isRebuttalFinishedOrDecided) {
+    return {
+      success: false,
+      db,
+      message: `Tiket ${target.nomorTiket} sudah selesai masa sanggah atau sudah memiliki nilai akhir sehingga tidak dapat direset.`,
+    };
+  }
+
+  db.evaluations = db.evaluations.filter((e) => e.id !== target.id);
+
+  let matchedTicket = false;
+  db.tickets = db.tickets.map((t) => {
+    const tNo = String(t.nomorTiket || '').trim().toLowerCase();
+    if (t.samplingId === target.id || (normalizedTicketNo !== '' && tNo === normalizedTicketNo)) {
+      matchedTicket = true;
+      const { samplingId: _removed, ...rest } = t;
+      return { ...rest, sampled: false };
+    }
+    return t;
+  });
+
+  if (!matchedTicket && target.ticket) {
+    const { samplingId: _removed, ...restTicket } = target.ticket;
+    db.tickets.unshift({ ...restTicket, sampled: false });
+  }
+
+  const mergedDeleted = new Set([
+    ...(Array.isArray(db.deletedEvaluationIds) ? db.deletedEvaluationIds : []),
+    target.id,
+  ]);
+  db.deletedEvaluationIds = Array.from(mergedDeleted).slice(-300);
+
+  db.sheetConfig = {
+    ...db.sheetConfig,
+    totalSyncedRows: db.tickets.length,
+    totalEvaluations: db.evaluations.length,
+    totalCalibrations: db.calibrations.length,
+    syncRevision: Date.now(),
+  };
+
+  saveServerDb(db);
+  return {
+    success: true,
+    db,
+    message: `Hasil sampling tiket ${target.nomorTiket} berhasil direset dan tiket kembali berstatus belum sampling untuk semua user.`,
   };
 }
 
@@ -498,6 +657,150 @@ export function updateUsersInDb(users: User[]): ServerDatabase {
   db.users = users;
   saveServerDb(db);
   return db;
+}
+
+export function mergeLocalStateInDb(payload: {
+  evaluations?: SamplingEvaluation[];
+  calibrations?: CalibrationRecord[];
+  deletedEvaluationIds?: string[];
+}): { db: ServerDatabase; mergedEvaluations: number; mergedCalibrations: number } {
+  const db = loadServerDb();
+  const deletedSet = new Set([
+    ...(Array.isArray(db.deletedEvaluationIds) ? db.deletedEvaluationIds : []),
+    ...(Array.isArray(payload?.deletedEvaluationIds)
+      ? payload.deletedEvaluationIds.map((id) => String(id || '').trim()).filter(Boolean)
+      : []),
+  ]);
+  db.deletedEvaluationIds = Array.from(deletedSet).slice(-300);
+
+  const statusRank: Record<string, number> = {
+    MENUNGGU_REVIEW_PETUGAS: 1,
+    PROSES_SANGGAHAN: 2,
+    SELESAI_DITERIMA: 3,
+    KEPUTUSAN_AKHIR: 4,
+  };
+
+  const pickBetterEval = (a: SamplingEvaluation, b: SamplingEvaluation): SamplingEvaluation => {
+    const scoreA =
+      (statusRank[a.status] || 0) * 100 +
+      (a.isCalibrated ? 50 : 0) +
+      (a.history?.length || 0);
+    const scoreB =
+      (statusRank[b.status] || 0) * 100 +
+      (b.isCalibrated ? 50 : 0) +
+      (b.history?.length || 0);
+    return scoreB >= scoreA ? b : a;
+  };
+
+  const evalById = new Map<string, SamplingEvaluation>();
+  for (const ev of db.evaluations) {
+    if (!ev?.id || deletedSet.has(ev.id)) continue;
+    evalById.set(ev.id, ev);
+  }
+
+  let mergedEvaluations = 0;
+  if (Array.isArray(payload?.evaluations)) {
+    for (const inc of payload.evaluations) {
+      if (!inc?.id || deletedSet.has(inc.id)) continue;
+      const existing = evalById.get(inc.id);
+      if (!existing) {
+        evalById.set(inc.id, inc);
+        mergedEvaluations++;
+      } else {
+        const chosen = pickBetterEval(existing, inc);
+        if (chosen !== existing) {
+          evalById.set(inc.id, chosen);
+          mergedEvaluations++;
+        }
+      }
+    }
+  }
+
+  // Deduplicate evaluations by normalized nomorTiket (keeping the most progressed one)
+  const evalByTicketNo = new Map<string, SamplingEvaluation>();
+  for (const ev of evalById.values()) {
+    const normNo = String(ev.nomorTiket || ev.ticket?.nomorTiket || '').trim().toLowerCase();
+    if (!normNo) {
+      evalByTicketNo.set(`__id_${ev.id}`, ev);
+      continue;
+    }
+    const prev = evalByTicketNo.get(normNo);
+    evalByTicketNo.set(normNo, prev ? pickBetterEval(prev, ev) : ev);
+  }
+  db.evaluations = Array.from(evalByTicketNo.values());
+
+  const calById = new Map<string, CalibrationRecord>();
+  for (const cal of db.calibrations) {
+    if (cal?.id && !deletedSet.has(cal.samplingEvaluationId)) {
+      calById.set(cal.id, cal);
+    }
+  }
+  let mergedCalibrations = 0;
+  if (Array.isArray(payload?.calibrations)) {
+    for (const cal of payload.calibrations) {
+      if (!cal?.id || deletedSet.has(cal.samplingEvaluationId)) continue;
+      if (!calById.has(cal.id)) {
+        calById.set(cal.id, cal);
+        mergedCalibrations++;
+      }
+    }
+  }
+  db.calibrations = Array.from(calById.values());
+
+  // Reconcile & deduplicate tickets prioritizing sampled records
+  const ticketDedupe = deduplicateTicketsPrioritizingSampled(db.tickets, db.evaluations, deletedSet);
+  db.tickets = ticketDedupe.tickets;
+
+  db.sheetConfig = {
+    ...db.sheetConfig,
+    totalSyncedRows: db.tickets.length,
+    totalEvaluations: db.evaluations.length,
+    totalCalibrations: db.calibrations.length,
+    syncRevision: Date.now(),
+  };
+
+  saveServerDb(db);
+  return { db, mergedEvaluations, mergedCalibrations };
+}
+
+/**
+ * Checks existing tickets and evaluations for duplicate nomorTiket and removes duplicates,
+ * prioritizing sampled records.
+ */
+export function deduplicateTicketsInDb(): {
+  db: ServerDatabase;
+  removedCount: number;
+  keptSampledCount: number;
+  totalCount: number;
+} {
+  const db = loadServerDb();
+  const deletedSet = new Set<string>(db.deletedEvaluationIds || []);
+  const evalDedupe = deduplicateEvaluationsByTicketNumber(db.evaluations, deletedSet);
+  const ticketDedupe = deduplicateTicketsPrioritizingSampled(
+    db.tickets,
+    evalDedupe.evaluations,
+    deletedSet
+  );
+
+  if (evalDedupe.removedCount > 0 || ticketDedupe.changed || ticketDedupe.removedCount > 0) {
+    db.evaluations = evalDedupe.evaluations;
+    db.tickets = ticketDedupe.tickets;
+    db.sheetConfig = {
+      ...db.sheetConfig,
+      totalSyncedRows: db.tickets.length,
+      totalEvaluations: db.evaluations.length,
+      totalCalibrations: db.calibrations.length,
+      syncRevision: Date.now(),
+    };
+    saveServerDb(db);
+  }
+
+  return {
+    db,
+    removedCount: ticketDedupe.removedCount,
+    keptSampledCount: ticketDedupe.keptSampledCount,
+    totalCount: db.tickets.length,
+  };
 }
 
 /**

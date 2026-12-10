@@ -2,6 +2,8 @@ import React, { useState, useMemo, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { SamplingEvaluation, IndicatorScore, CalibrationRecord, Indicator } from '../types';
 import { DEFAULT_NILAI_OPTIONS, getOptionPercentage } from '../data/mockData';
+import { getResetSamplingEligibility } from '../utils/resetUtils';
+import { ResetSamplingModal } from './ResetSamplingModal';
 import {
   GitCompare,
   History,
@@ -39,6 +41,7 @@ export const CalibrationView: React.FC = () => {
     setCalibrationFilters,
     filteredCalibrations,
     evaluateTicketWithAI,
+    resetSamplingEvaluation,
   } = useApp();
 
   // Sub-tabs: 'isi' | 'history' | 'dashboard'
@@ -59,6 +62,28 @@ export const CalibrationView: React.FC = () => {
   const [calibratorNotes, setCalibratorNotes] = useState('');
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [resetToastError, setResetToastError] = useState<string | null>(null);
+  const [resetTarget, setResetTarget] = useState<SamplingEvaluation | null>(null);
+  const [isResetting, setIsResetting] = useState(false);
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget || isResetting) return;
+    setIsResetting(true);
+    try {
+      const res = await resetSamplingEvaluation(resetTarget.id);
+      setResetTarget(null);
+      if (res.success) {
+        setResetToastError(null);
+        setToastMessage(res.message);
+        setTimeout(() => setToastMessage(null), 6000);
+      } else {
+        setResetToastError(res.message);
+        setTimeout(() => setResetToastError(null), 6000);
+      }
+    } finally {
+      setIsResetting(false);
+    }
+  };
 
   // Filter in Isi Kalibrasi list (all | uncalibrated | calibrated)
   const [isiStatusFilter, setIsiStatusFilter] = useState<'all' | 'uncalibrated' | 'calibrated'>('all');
@@ -502,6 +527,12 @@ export const CalibrationView: React.FC = () => {
           </div>
         </div>
       )}
+      {resetToastError && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 shadow-sm flex items-center gap-3 animate-in fade-in">
+          <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          <p className="text-xs font-semibold">{resetToastError}</p>
+        </div>
+      )}
 
       {/* Main Header & Sub-Tab Switcher */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4">
@@ -751,32 +782,64 @@ export const CalibrationView: React.FC = () => {
                             )}
                           </td>
                           <td className="py-3 px-3 text-right">
-                            {item.isCalibrated ? (
-                              <div className="flex flex-col items-end gap-1">
-                                <span className="px-2.5 py-1 bg-slate-100 text-slate-400 rounded-md text-[10px] font-semibold border border-slate-200 cursor-not-allowed">
-                                  🔒 Maks 1x Kalibrasi
-                                </span>
+                            {(() => {
+                              const resetEligibility = getResetSamplingEligibility(item, calibrations);
+                              const resetBtn = (
                                 <button
                                   type="button"
+                                  disabled={!resetEligibility.canReset}
                                   onClick={() => {
-                                    setActiveSubTab('history');
-                                    setHistorySearch(item.nomorTiket);
+                                    if (resetEligibility.canReset) setResetTarget(item);
                                   }}
-                                  className="text-[11px] text-purple-700 hover:text-purple-900 font-bold underline cursor-pointer"
+                                  title={resetEligibility.reason}
+                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition flex items-center gap-1.5 ${
+                                    resetEligibility.canReset
+                                      ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 cursor-pointer'
+                                      : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+                                  }`}
                                 >
-                                  Lihat di History
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  Reset
                                 </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleStartCalibration(item)}
-                                className="px-3.5 py-1.5 bg-gradient-to-r from-purple-700 to-teal-700 hover:from-purple-800 hover:to-teal-800 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 ml-auto cursor-pointer shadow-xs"
-                              >
-                                <Scale className="w-3.5 h-3.5 text-amber-300" />
-                                Lakukan Kalibrasi
-                              </button>
-                            )}
+                              );
+
+                              if (item.isCalibrated) {
+                                return (
+                                  <div className="flex flex-col items-end gap-1">
+                                    <div className="flex items-center justify-end gap-1.5">
+                                      <span className="px-2.5 py-1 bg-slate-100 text-slate-400 rounded-md text-[10px] font-semibold border border-slate-200 cursor-not-allowed">
+                                        🔒 Maks 1x Kalibrasi
+                                      </span>
+                                      {resetBtn}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveSubTab('history');
+                                        setHistorySearch(item.nomorTiket);
+                                      }}
+                                      className="text-[11px] text-purple-700 hover:text-purple-900 font-bold underline cursor-pointer"
+                                    >
+                                      Lihat di History
+                                    </button>
+                                  </div>
+                                );
+                              }
+
+                              return (
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartCalibration(item)}
+                                    className="px-3.5 py-1.5 bg-gradient-to-r from-purple-700 to-teal-700 hover:from-purple-800 hover:to-teal-800 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-xs"
+                                  >
+                                    <Scale className="w-3.5 h-3.5 text-amber-300" />
+                                    Lakukan Kalibrasi
+                                  </button>
+                                  {resetBtn}
+                                </div>
+                              );
+                            })()}
                           </td>
                         </tr>
                       ))}
@@ -1237,12 +1300,22 @@ export const CalibrationView: React.FC = () => {
                       <strong>Catatan Kalibrasi:</strong> "{item.catatanKalibrasi}"
                     </div>
 
-                    <div className="pt-2 flex justify-end">
+                    <div className="pt-2 flex items-center justify-end gap-3">
                       <button
+                        type="button"
                         onClick={() => setSelectedHistoryItem(item)}
-                        className="text-xs font-semibold text-purple-700 hover:text-purple-900 underline"
+                        className="text-xs font-semibold text-purple-700 hover:text-purple-900 underline cursor-pointer"
                       >
                         Lihat Rincian Perbandingan Indikator →
+                      </button>
+                      <button
+                        type="button"
+                        disabled
+                        title="Tiket telah dikalibrasi sehingga hasil sampling tidak dapat direset"
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-bold border bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70 flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Reset
                       </button>
                     </div>
                   </div>
@@ -1608,12 +1681,13 @@ export const CalibrationView: React.FC = () => {
                     <th className="py-2.5 px-3 text-center">Nilai QA</th>
                     <th className="py-2.5 px-3 text-center">Nilai Kalibrasi</th>
                     <th className="py-2.5 px-3 text-center">Keselarasan (%)</th>
+                    <th className="py-2.5 px-3 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {dashboardList.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-6 text-center text-slate-400">
+                      <td colSpan={8} className="py-6 text-center text-slate-400">
                         Tidak ada data kalibrasi yang cocok dengan kombinasi 5 filter di atas.
                       </td>
                     </tr>
@@ -1627,6 +1701,17 @@ export const CalibrationView: React.FC = () => {
                         <td className="py-2.5 px-3 text-center font-bold text-teal-700">{c.nilaiSamplingQA}</td>
                         <td className="py-2.5 px-3 text-center font-bold text-purple-700">{c.nilaiKalibrasi}</td>
                         <td className="py-2.5 px-3 text-center font-extrabold text-emerald-700">{c.persentaseKesesuaian}%</td>
+                        <td className="py-2.5 px-3 text-right">
+                          <button
+                            type="button"
+                            disabled
+                            title="Tiket telah dikalibrasi sehingga hasil sampling tidak dapat direset"
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-bold border bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70 inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            Reset
+                          </button>
+                        </td>
                       </tr>
                     ))
                   )}
@@ -1636,6 +1721,15 @@ export const CalibrationView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ResetSamplingModal
+        target={resetTarget}
+        isResetting={isResetting}
+        onClose={() => {
+          if (!isResetting) setResetTarget(null);
+        }}
+        onConfirm={handleConfirmReset}
+      />
     </div>
   );
 };

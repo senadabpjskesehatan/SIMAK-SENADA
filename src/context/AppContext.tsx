@@ -6,6 +6,7 @@ import {
   Ticket,
   SamplingEvaluation,
   FilterState,
+  SamplingFilterState,
   GoogleSheetConfig,
   IndicatorScore,
   SanggahanData,
@@ -30,9 +31,16 @@ import {
   parseExcelFile,
   generateSampleGoogleSheetCSV,
   cleanCategory,
+  cleanTicketNumberText,
   detectDelimiter,
   normalizeRating,
+  sheetToRowsPreservingText,
 } from '../utils/csvParser';
+import {
+  deduplicateEvaluationsByTicketNumber,
+  deduplicateTicketsPrioritizingSampled,
+  normalizeTicketNumberKey,
+} from '../utils/ticketDedupeUtils';
 import * as XLSX from 'xlsx';
 import {
   collection,
@@ -52,7 +60,12 @@ import {
   OperationType,
   buildFirestoreErrorInfo,
 } from '../firebaseConfig';
-import { formatJakartaTime } from '../utils/dateUtils';
+import {
+  formatJakartaTime,
+  isRebuttalDeadlinePassedJakarta,
+  parseSamplingDateTimeToMs,
+  sortEvaluationsBySamplingDateDesc,
+} from '../utils/dateUtils';
 import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 
 const cleanFirestoreData = (obj: any): any => {
@@ -72,11 +85,49 @@ const cleanFirestoreData = (obj: any): any => {
   return cleaned;
 };
 
-// Quota detection & graceful fallback to local server database (data/senada_db.json)
-let firestoreQuotaExceededGlobal = false;
+// Quota detection & graceful fallback to local storage + server database (data/senada_db.json)
+const getPacificDateStr = (): string => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+};
+
+const QUOTA_DATE_KEY = 'senada_firestore_write_quota_date_v1';
+const LOCAL_EVAL_UPSERTS_KEY = 'senada_local_eval_upserts_v1';
+const LOCAL_EVAL_DELETES_KEY = 'senada_local_eval_deletes_v1';
+const LOCAL_CAL_UPSERTS_KEY = 'senada_local_cal_upserts_v1';
+
+const isPersistedQuotaExceededToday = (): boolean => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(QUOTA_DATE_KEY) === getPacificDateStr();
+  } catch {
+    return false;
+  }
+};
+
+let firestoreQuotaExceededGlobal = isPersistedQuotaExceededToday();
 const quotaListeners = new Set<(exceeded: boolean) => void>();
 
 export const notifyQuotaExceeded = (exceeded = true) => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (exceeded) {
+        window.localStorage.setItem(QUOTA_DATE_KEY, getPacificDateStr());
+      } else {
+        window.localStorage.removeItem(QUOTA_DATE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
   if (firestoreQuotaExceededGlobal !== exceeded) {
     firestoreQuotaExceededGlobal = exceeded;
     quotaListeners.forEach((l) => l(exceeded));
@@ -93,6 +144,184 @@ export const isQuotaError = (err: any): boolean => {
     msg.includes('Free daily write units') ||
     msg.includes('Free daily read units')
   );
+};
+
+const readLocalJson = <T,>(key: string, fallback: T): T => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+const writeLocalJson = (key: string, value: unknown): void => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+};
+
+const recordLocalEvalUpsert = (ev: SamplingEvaluation) => {
+  if (!ev?.id) return;
+  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+  upserts[ev.id] = ev;
+  writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
+  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
+  if (deletes.includes(ev.id)) {
+    writeLocalJson(LOCAL_EVAL_DELETES_KEY, deletes.filter((id) => id !== ev.id));
+  }
+};
+
+const recordLocalEvalUpsertsBatch = (evalList: SamplingEvaluation[]) => {
+  if (!evalList || evalList.length === 0) return;
+  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+  const newIds = new Set<string>();
+  for (const ev of evalList) {
+    if (!ev?.id) continue;
+    upserts[ev.id] = ev;
+    newIds.add(ev.id);
+  }
+  writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
+  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
+  if (deletes.some((id) => newIds.has(id))) {
+    writeLocalJson(LOCAL_EVAL_DELETES_KEY, deletes.filter((id) => !newIds.has(id)));
+  }
+};
+
+const clearLocalEvalUpsertsBatch = (evalIds: string[]) => {
+  if (!evalIds || evalIds.length === 0) return;
+  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+  let changed = false;
+  for (const id of evalIds) {
+    if (upserts[id]) {
+      delete upserts[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
+  }
+};
+
+const recordLocalEvalDelete = (evalId: string) => {
+  if (!evalId) return;
+  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+  if (upserts[evalId]) {
+    delete upserts[evalId];
+    writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
+  }
+  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
+  if (!deletes.includes(evalId)) {
+    writeLocalJson(LOCAL_EVAL_DELETES_KEY, [...deletes, evalId]);
+  }
+};
+
+const recordLocalCalUpsert = (cal: CalibrationRecord) => {
+  if (!cal?.id) return;
+  const upserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
+  upserts[cal.id] = cal;
+  writeLocalJson(LOCAL_CAL_UPSERTS_KEY, upserts);
+};
+
+const pickMoreProgressedEvaluation = (a: SamplingEvaluation, b: SamplingEvaluation): SamplingEvaluation => {
+  const rank: Record<string, number> = {
+    MENUNGGU_REVIEW_PETUGAS: 1,
+    PROSES_SANGGAHAN: 2,
+    SELESAI_DITERIMA: 3,
+    KEPUTUSAN_AKHIR: 4,
+  };
+  const scoreA = (rank[a.status] || 0) * 100 + (a.isCalibrated ? 50 : 0) + (a.history?.length || 0);
+  const scoreB = (rank[b.status] || 0) * 100 + (b.isCalibrated ? 50 : 0) + (b.history?.length || 0);
+  return scoreB >= scoreA ? b : a;
+};
+
+const mergeEvaluationsWithLocal = (
+  incomingList: SamplingEvaluation[],
+  currentLocalList: SamplingEvaluation[] = [],
+  includeCurrentLocalWhenQuotaExceeded = firestoreQuotaExceededGlobal
+): SamplingEvaluation[] => {
+  const localUpserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+
+  const byId = new Map<string, SamplingEvaluation>();
+  for (const ev of incomingList) {
+    if (!ev?.id || localDeletes.has(ev.id)) continue;
+    byId.set(ev.id, ev);
+  }
+
+  if (includeCurrentLocalWhenQuotaExceeded) {
+    for (const ev of currentLocalList) {
+      if (!ev?.id || localDeletes.has(ev.id)) continue;
+      const existing = byId.get(ev.id);
+      byId.set(ev.id, existing ? pickMoreProgressedEvaluation(existing, ev) : ev);
+    }
+  }
+
+  for (const ev of Object.values(localUpserts)) {
+    if (!ev?.id || localDeletes.has(ev.id)) continue;
+    const existing = byId.get(ev.id);
+    byId.set(ev.id, existing ? pickMoreProgressedEvaluation(existing, ev) : ev);
+  }
+
+  const byTicketNo = new Map<string, SamplingEvaluation>();
+  for (const ev of byId.values()) {
+    const normNo = String(ev.nomorTiket || ev.ticket?.nomorTiket || '').trim().toLowerCase();
+    if (!normNo) {
+      byTicketNo.set(`__id_${ev.id}`, ev);
+      continue;
+    }
+    const prev = byTicketNo.get(normNo);
+    byTicketNo.set(normNo, prev ? pickMoreProgressedEvaluation(prev, ev) : ev);
+  }
+  return sortEvaluationsBySamplingDateDesc(Array.from(byTicketNo.values()));
+};
+
+const mergeCalibrationsWithLocal = (
+  incomingList: CalibrationRecord[],
+  currentLocalList: CalibrationRecord[] = [],
+  includeCurrentLocalWhenQuotaExceeded = firestoreQuotaExceededGlobal
+): CalibrationRecord[] => {
+  const localUpserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
+  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+
+  const byId = new Map<string, CalibrationRecord>();
+  for (const cal of incomingList) {
+    if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
+    byId.set(cal.id, cal);
+  }
+  if (includeCurrentLocalWhenQuotaExceeded) {
+    for (const cal of currentLocalList) {
+      if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
+      if (!byId.has(cal.id)) byId.set(cal.id, cal);
+    }
+  }
+  for (const cal of Object.values(localUpserts)) {
+    if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
+    byId.set(cal.id, cal);
+  }
+  const merged = Array.from(byId.values());
+  merged.sort((a, b) => (b.tanggalKalibrasi || '').localeCompare(a.tanggalKalibrasi || ''));
+  return merged;
+};
+
+const reconcileTicketsWithEvaluations = (
+  ticketList: Ticket[],
+  evalList: SamplingEvaluation[],
+  clearMissingSampled = false
+): Ticket[] => {
+  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+  const res = deduplicateTicketsPrioritizingSampled(
+    ticketList,
+    evalList,
+    localDeletes,
+    clearMissingSampled
+  );
+  return res.changed ? res.tickets : ticketList;
 };
 
 const handleFirestoreError = (
@@ -116,6 +345,13 @@ const safeSetDoc = async (
   data: any,
   options?: any
 ): Promise<{ success: boolean; error?: string; quotaExceeded?: boolean }> => {
+  if (firestoreQuotaExceededGlobal) {
+    return {
+      success: false,
+      quotaExceeded: true,
+      error: 'Kuota harian Firestore tercapai — data disimpan secara lokal & server.',
+    };
+  }
   try {
     const cleaned = cleanFirestoreData(data);
     if (options !== undefined) {
@@ -144,13 +380,44 @@ const safeSetDoc = async (
   }
 };
 
+const safeDeleteDoc = async (
+  docRef: any,
+  pathLabel?: string
+): Promise<{ success: boolean; quotaExceeded?: boolean; error?: string }> => {
+  if (firestoreQuotaExceededGlobal) {
+    return {
+      success: false,
+      quotaExceeded: true,
+      error: 'Kuota harian Firestore tercapai — penghapusan disimpan di lokal & server.',
+    };
+  }
+  try {
+    await deleteDoc(docRef);
+    return { success: true };
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      notifyQuotaExceeded(true);
+      return {
+        success: false,
+        quotaExceeded: true,
+        error: err?.message || 'Kuota harian Firestore tercapai.',
+      };
+    }
+    handleFirestoreError(err, OperationType.DELETE, pathLabel || docRef?.path || null);
+    return {
+      success: false,
+      error: err?.message || 'Gagal menghapus dokumen di Firebase Firestore.',
+    };
+  }
+};
+
 export const toSafeDocId = (rawId: string): string => {
   if (!rawId) return `DOC-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
   return String(rawId).trim().replace(/[\/\\]/g, '_').replace(/\s+/g, '_');
 };
 
 const batchSetDocs = async (items: { path: string; id: string; data: any }[]) => {
-  if (!items || items.length === 0) return;
+  if (!items || items.length === 0 || firestoreQuotaExceededGlobal) return;
   const CHUNK_SIZE = 350;
   for (let i = 0; i < items.length; i += CHUNK_SIZE) {
     if (firestoreQuotaExceededGlobal) break;
@@ -221,6 +488,14 @@ const saveTicketsToFirestore = async (
   updatedAt: string,
   syncRevision: number
 ): Promise<{ success: boolean; error?: string; quotaExceeded?: boolean }> => {
+  if (firestoreQuotaExceededGlobal) {
+    return {
+      success: false,
+      quotaExceeded: true,
+      error: 'Kuota harian Firestore tercapai — data tiket disimpan di lokal & server.',
+    };
+  }
+
   const cleanedTickets = cleanFirestoreData(ticketsList) as Ticket[];
 
   if (cleanedTickets.length === 0) {
@@ -256,6 +531,13 @@ const saveTicketsToFirestore = async (
   try {
     const BATCH_DOC_LIMIT = 8;
     for (let i = 0; i < chunks.length; i += BATCH_DOC_LIMIT) {
+      if (firestoreQuotaExceededGlobal) {
+        return {
+          success: false,
+          quotaExceeded: true,
+          error: 'Kuota harian Firestore tercapai.',
+        };
+      }
       const slice = chunks.slice(i, i + BATCH_DOC_LIMIT);
       const batch = writeBatch(db);
       slice.forEach((chunkTickets, offset) => {
@@ -317,6 +599,64 @@ const saveTicketsToFirestore = async (
   }
 };
 
+/**
+ * Non-destructive compatibility normalizer for already-synced Ticket records.
+ * Preserves all existing synced values verbatim across app version / logic updates
+ * without re-running parser normalization (like cleanCategory) on stored data.
+ */
+export const normalizeSyncedTicketForRead = (t: Ticket): Ticket => {
+  if (!t || typeof t !== 'object') return t;
+  const rawCategory = t.kategori;
+  const preservedCategory =
+    rawCategory !== undefined && rawCategory !== null && String(rawCategory).trim() !== ''
+      ? String(rawCategory)
+      : 'Informasi';
+
+  return {
+    ...t,
+    nomorTiket: t.nomorTiket !== undefined && t.nomorTiket !== null ? String(t.nomorTiket) : '',
+    kategori: preservedCategory,
+    interaksi: t.interaksi !== undefined && t.interaksi !== null ? String(t.interaksi) : '',
+    rating: normalizeRating(t.rating),
+  };
+};
+
+/**
+ * Non-destructive compatibility normalizer for already-synced SamplingEvaluation records.
+ * Backfills derived display helpers (such as sampledAtMs) purely in memory without mutating synced fields.
+ */
+export const normalizeSyncedEvaluationForRead = (ev: SamplingEvaluation): SamplingEvaluation => {
+  if (!ev || typeof ev !== 'object') return ev;
+  const normalizedTicket = ev.ticket ? normalizeSyncedTicketForRead(ev.ticket) : ev.ticket;
+  const idEpochMatch = typeof ev.id === 'string' ? ev.id.match(/^SMP-(\d{13})(?:$|[-_])/) : null;
+  const idEpochMs = idEpochMatch ? Number(idEpochMatch[1]) : 0;
+  const derivedMs =
+    typeof ev.sampledAtMs === 'number' && Number.isFinite(ev.sampledAtMs) && ev.sampledAtMs > 0
+      ? ev.sampledAtMs
+      : Number.isFinite(idEpochMs) && idEpochMs > 0
+      ? idEpochMs
+      : parseSamplingDateTimeToMs(ev.sampledAt || ev.history?.[0]?.timestamp || ev.tanggalSampling);
+
+  return {
+    ...ev,
+    nomorTiket: ev.nomorTiket !== undefined && ev.nomorTiket !== null ? String(ev.nomorTiket) : '',
+    ticket: normalizedTicket,
+    ...(derivedMs > 0 ? { sampledAtMs: derivedMs } : {}),
+  };
+};
+
+/**
+ * Non-destructive compatibility normalizer for already-synced CalibrationRecord items.
+ */
+export const normalizeSyncedCalibrationForRead = (cal: CalibrationRecord): CalibrationRecord => {
+  if (!cal || typeof cal !== 'object') return cal;
+  return {
+    ...cal,
+    nomorTiket: cal.nomorTiket !== undefined && cal.nomorTiket !== null ? String(cal.nomorTiket) : '',
+    ticket: cal.ticket ? normalizeSyncedTicketForRead(cal.ticket) : cal.ticket,
+  };
+};
+
 const loadTicketsFromFirestoreData = async (
   data: any,
   preferServer = false
@@ -341,18 +681,11 @@ const loadTicketsFromFirestoreData = async (
           : [];
       })
     );
-    const combined = chunkResults.flat().map((t) => ({
-      ...t,
-      kategori: cleanCategory(t.kategori),
-    }));
-    return combined;
+    return chunkResults.flat().map(normalizeSyncedTicketForRead);
   }
 
   if (Array.isArray(data.tickets)) {
-    return data.tickets.map((t: Ticket) => ({
-      ...t,
-      kategori: cleanCategory(t.kategori),
-    }));
+    return data.tickets.map(normalizeSyncedTicketForRead);
   }
 
   return null;
@@ -409,6 +742,13 @@ interface AppContextType {
   clearSyncedData: (
     scope?: 'unsampled_only' | 'all_synced'
   ) => Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }>;
+  deduplicateExistingTickets: () => Promise<{
+    success: boolean;
+    removedCount: number;
+    keptSampledCount: number;
+    totalCount: number;
+    message: string;
+  }>;
   syncFirebaseCloudData: () => Promise<{ success: boolean; message: string; count?: number }>;
   syncFromRemoteConfig: () => Promise<{ success: boolean; message: string; count?: number }>;
   isFirebaseSyncing: boolean;
@@ -434,6 +774,7 @@ interface AppContextType {
   submitPetugasSanggahan: (evaluationId: string, sanggahan: SanggahanData) => void;
   submitQaKeputusanAkhir: (evaluationId: string, keputusan: KeputusanAkhirData) => void;
   deleteEvaluationsByPeriod: (period: string) => Promise<{ success: boolean; message: string; count: number }>;
+  resetSamplingEvaluation: (evaluationId: string) => Promise<{ success: boolean; message: string }>;
 
   // Calibration module
   calibrations: CalibrationRecord[];
@@ -450,6 +791,9 @@ interface AppContextType {
   // Filtering
   filters: FilterState;
   setFilters: React.Dispatch<React.SetStateAction<FilterState>>;
+  samplingFilters: SamplingFilterState;
+  setSamplingFilters: React.Dispatch<React.SetStateAction<SamplingFilterState>>;
+  resetSamplingFilters: () => void;
   filteredTickets: Ticket[];
   filteredEvaluations: SamplingEvaluation[];
 
@@ -478,10 +822,13 @@ interface AppContextType {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
+const CURRENT_DATA_SCHEMA_VERSION = 12;
+
 const STORAGE_KEYS = {
   USER: 'senada_user_session_v11',
   SESSION_START: 'senada_session_start_v11',
   SESSION_EXPIRES: 'senada_session_expires_v11',
+  SAMPLING_FILTERS: 'senada_sampling_filters_v11',
   USERS_LIST: 'senada_users_list_v11_persistent',
   INDICATORS: 'senada_indicators_v11_persistent',
   TICKETS: 'senada_tickets_v11_persistent',
@@ -489,6 +836,7 @@ const STORAGE_KEYS = {
   CALIBRATIONS: 'senada_calibrations_v11_persistent',
   SHEET: 'senada_sheet_v11_persistent',
   SYNC_REV: 'senada_sync_rev_v11',
+  SCHEMA_VERSION: 'senada_data_schema_version',
 };
 
 // Maximum session duration: 60 minutes (3,600,000 ms)
@@ -570,15 +918,13 @@ const safeStorage = {
   },
 };
 
-// Cleanup old legacy storage with default dummy data & previous user caches
-['v1', 'v2', 'v3', 'v4', 'v4_clean', 'v5', 'v6', 'v7', 'v7_complete', 'v8_flow', 'v9', 'v10_nodata'].forEach((ver) => {
-  safeStorage.removeItem(`senada_tickets_${ver}`);
-  safeStorage.removeItem(`senada_evaluations_${ver}`);
-  safeStorage.removeItem(`senada_calibrations_${ver}`);
-  safeStorage.removeItem(`senada_sheet_${ver}`);
-  safeStorage.removeItem(`senada_user_${ver}`);
-  safeStorage.removeItem(`senada_users_list_${ver}`);
-});
+// Non-destructive schema compatibility check: never delete or overwrite already-synced data when upgrading app versions.
+(() => {
+  const prevVersion = Number(safeStorage.getItem(STORAGE_KEYS.SCHEMA_VERSION) || '0');
+  if (prevVersion < CURRENT_DATA_SCHEMA_VERSION) {
+    safeStorage.setItem(STORAGE_KEYS.SCHEMA_VERSION, String(CURRENT_DATA_SCHEMA_VERSION));
+  }
+})();
 
 // Robust ticket synchronization & merging engine for Client, Server, and Netlify
 export function mergeTicketsList(
@@ -587,96 +933,125 @@ export function mergeTicketsList(
   evaluations: SamplingEvaluation[],
   mode: 'use_data' | 'append_data' = 'use_data'
 ): { nextTickets: Ticket[]; addedCount: number; totalCount: number } {
+  const normKey = (no: unknown) => String(no ?? '').trim().toLowerCase();
+
   const sampledSet = new Set<string>();
   const evalMap = new Map<string, string>();
   evaluations.forEach((e) => {
-    const num = String(e.nomorTiket || '').trim();
-    if (num) {
-      sampledSet.add(num);
-      evalMap.set(num, e.id);
+    const key = normKey(e.nomorTiket || e.ticket?.nomorTiket);
+    if (key) {
+      sampledSet.add(key);
+      evalMap.set(key, e.id);
     }
   });
 
+  // Deduplicate existing tickets strictly by normalized nomorTiket (preferring sampled record)
   const existingSampledTickets: Ticket[] = [];
   const existingTicketMap = new Map<string, Ticket>();
+  const dedupedExisting: Ticket[] = [];
 
   currentTickets.forEach((t) => {
-    const key = `${String(t.nomorTiket || '').trim()}__${String(t.tanggalTiket || '').trim()}`;
-    existingTicketMap.set(key, t);
-    const num = String(t.nomorTiket || '').trim();
-    if (t.sampled || sampledSet.has(num)) {
-      existingSampledTickets.push({
-        ...t,
-        sampled: true,
-        samplingId: t.samplingId || evalMap.get(num),
-      });
+    const rawNo = String(t.nomorTiket ?? '').trim();
+    const key = normKey(rawNo);
+    if (!key) return;
+    const isSampled = Boolean(t.sampled) || sampledSet.has(key);
+    const normalizedTicket: Ticket = {
+      ...t,
+      nomorTiket: rawNo,
+      sampled: isSampled,
+      samplingId: t.samplingId || (isSampled ? evalMap.get(key) : undefined),
+    };
+    const prev = existingTicketMap.get(key);
+    if (!prev) {
+      existingTicketMap.set(key, normalizedTicket);
+      dedupedExisting.push(normalizedTicket);
+    } else if (!prev.sampled && normalizedTicket.sampled) {
+      existingTicketMap.set(key, normalizedTicket);
+      const idx = dedupedExisting.findIndex((x) => normKey(x.nomorTiket) === key);
+      if (idx !== -1) dedupedExisting[idx] = normalizedTicket;
     }
+  });
+
+  dedupedExisting.forEach((t) => {
+    if (t.sampled) existingSampledTickets.push(t);
   });
 
   let nextTickets: Ticket[] = [];
   let addedCount = 0;
 
   if (mode === 'append_data') {
-    nextTickets = [...currentTickets];
+    nextTickets = [...dedupedExisting];
     for (const inc of incomingTickets) {
-      const key = `${String(inc.nomorTiket || '').trim()}__${String(inc.tanggalTiket || '').trim()}`;
+      const rawNo = String(inc.nomorTiket ?? '').trim();
+      const key = normKey(rawNo);
+      if (!key) continue;
       if (!existingTicketMap.has(key)) {
-        const num = String(inc.nomorTiket || '').trim();
-        const isSampled = sampledSet.has(num);
+        const isSampled = sampledSet.has(key);
         const ticketToAdd: Ticket = {
           ...inc,
+          nomorTiket: rawNo,
           kategori: cleanCategory(inc.kategori),
           sampled: isSampled,
-          samplingId: isSampled ? evalMap.get(num) : undefined,
+          samplingId: isSampled ? evalMap.get(key) : undefined,
         };
         nextTickets.push(ticketToAdd);
         existingTicketMap.set(key, ticketToAdd);
         addedCount++;
       } else {
-        const index = nextTickets.findIndex(
-          (t) => `${String(t.nomorTiket || '').trim()}__${String(t.tanggalTiket || '').trim()}` === key
-        );
+        // Preserve already-synced tickets verbatim; never read same nomorTiket as new data
+        const index = nextTickets.findIndex((t) => normKey(t.nomorTiket) === key);
         if (index !== -1) {
           const existing = nextTickets[index];
+          const isSampled = Boolean(existing.sampled) || sampledSet.has(key);
           nextTickets[index] = {
             ...existing,
-            ...inc,
-            kategori: cleanCategory(inc.kategori || existing.kategori),
-            sampled: existing.sampled,
-            samplingId: existing.samplingId,
+            ...(existing.interaksi === undefined && inc.interaksi ? { interaksi: inc.interaksi } : {}),
+            sampled: isSampled,
+            samplingId: existing.samplingId || (isSampled ? evalMap.get(key) : undefined),
           };
         }
       }
     }
   } else {
-    // Mode Gunakan Data: Ganti seluruh data yang belum disampling, pertahankan data yang telah disampling
+    // Mode Gunakan Data: Ganti seluruh data yang belum disampling, pertahankan data yang telah disampling secara utuh, tanpa duplikasi nomorTiket
     const sampledTicketNumberMap = new Map<string, Ticket>();
     existingSampledTickets.forEach((t) => {
-      sampledTicketNumberMap.set(String(t.nomorTiket || '').trim(), t);
+      const key = normKey(t.nomorTiket);
+      if (key) sampledTicketNumberMap.set(key, t);
     });
 
     const incomingMap = new Map<string, Ticket>();
     for (const inc of incomingTickets) {
-      const num = String(inc.nomorTiket || '').trim();
-      const isSampled = sampledSet.has(num) || sampledTicketNumberMap.has(num);
-      const existingSampled = sampledTicketNumberMap.get(num);
+      const rawNo = String(inc.nomorTiket ?? '').trim();
+      const key = normKey(rawNo);
+      if (!key || incomingMap.has(key)) continue;
 
-      const processedTicket: Ticket = {
-        ...inc,
-        kategori: cleanCategory(inc.kategori),
-        sampled: isSampled,
-        samplingId: isSampled ? (existingSampled?.samplingId || evalMap.get(num)) : undefined,
-      };
+      const existingSampled = sampledTicketNumberMap.get(key);
+      const isSampled = sampledSet.has(key) || Boolean(existingSampled);
 
-      const key = `${num}__${String(inc.tanggalTiket || '').trim()}`;
+      const processedTicket: Ticket = existingSampled
+        ? {
+            ...existingSampled,
+            ...(existingSampled.interaksi === undefined && inc.interaksi ? { interaksi: inc.interaksi } : {}),
+            sampled: true,
+            samplingId: existingSampled.samplingId || evalMap.get(key),
+          }
+        : {
+            ...inc,
+            nomorTiket: rawNo,
+            kategori: cleanCategory(inc.kategori),
+            sampled: isSampled,
+            samplingId: isSampled ? evalMap.get(key) : undefined,
+          };
+
       incomingMap.set(key, processedTicket);
       addedCount++;
     }
 
     nextTickets = Array.from(incomingMap.values());
     for (const sTicket of existingSampledTickets) {
-      const key = `${String(sTicket.nomorTiket || '').trim()}__${String(sTicket.tanggalTiket || '').trim()}`;
-      if (!incomingMap.has(key)) {
+      const key = normKey(sTicket.nomorTiket);
+      if (key && !incomingMap.has(key)) {
         nextTickets.unshift(sTicket);
       }
     }
@@ -702,6 +1077,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   useEffect(() => {
     testFirestoreConnection().then((res) => {
       setIsFirebaseConnected(res.connected);
+      isFirebaseConnectedRef.current = res.connected;
       if (!res.connected && res.error) {
         setFirebaseError(res.error);
       } else {
@@ -768,16 +1144,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (usersList.length > 0) {
           setUsers(usersList);
           safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(usersList));
-        } else {
-          if (!firestoreQuotaExceededGlobal) {
-            const batchItems = INITIAL_USERS.map((u) => ({
-              path: 'users',
-              id: u.id,
-              data: u,
-            }));
-            await batchSetDocs(batchItems);
+        } else if (!snapshot.metadata.fromCache) {
+          // Only seed defaults when confirmed empty on Firestore server (never overwrite on cold cache or updates)
+          try {
+            const serverSnap = await getDocsFromServer(collection(db, 'users'));
+            if (serverSnap.empty) {
+              if (!firestoreQuotaExceededGlobal) {
+                const batchItems = INITIAL_USERS.map((u) => ({
+                  path: 'users',
+                  id: u.id,
+                  data: u,
+                }));
+                await batchSetDocs(batchItems);
+              }
+              setUsers(INITIAL_USERS);
+            }
+          } catch {
+            // Keep existing users on network error
           }
-          setUsers(INITIAL_USERS);
         }
       },
       (error) => {
@@ -791,7 +1175,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // 3. Active Tab
   const [activeTab, setActiveTab] = useState<string>('dashboard');
 
-  // 4. Indicators synced with Firestore
+  // 4. Indicators synced with Firestore (preserved verbatim without auto-rewriting saved weights/SOP on version updates)
   const [indicators, setIndicators] = useState<Indicator[]>(() => {
     const saved = safeStorage.getItem(STORAGE_KEYS.INDICATORS);
     if (saved) {
@@ -821,47 +1205,23 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             if (noA !== noB) return noA - noB;
             return a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: 'base' });
           });
-
-          // Periksa apakah indikator standar masih memakai nomor urut atau bobot lama (misal 9% atau 10%)
-          const needsCalibration = indList.some((ind) => {
-            const def = INITIAL_INDICATORS.find(
-              (d) => d.id === ind.id || d.nama.toLowerCase() === ind.nama.toLowerCase()
-            );
-            if (!def) return false;
-            return ind.nomorSOP === undefined || (def.bobot !== ind.bobot && (ind.bobot === 9 || (ind.id === 'ind-5' && ind.bobot === 10)));
-          });
-
-          if (needsCalibration) {
-            const updatedList = indList.map((ind) => {
-              const def = INITIAL_INDICATORS.find(
-                (d) => d.id === ind.id || d.nama.toLowerCase() === ind.nama.toLowerCase()
-              );
-              if (def) {
-                const newBobot = (ind.bobot === 9 || (ind.id === 'ind-5' && ind.bobot === 10)) ? def.bobot : ind.bobot;
-                return { ...ind, nomorSOP: def.nomorSOP, bobot: newBobot };
+          setIndicators(indList);
+          safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(indList));
+        } else if (!snapshot.metadata.fromCache) {
+          try {
+            const serverSnap = await getDocsFromServer(collection(db, 'indicators'));
+            if (serverSnap.empty) {
+              if (!firestoreQuotaExceededGlobal) {
+                for (const ind of INITIAL_INDICATORS) {
+                  await safeSetDoc(doc(db, 'indicators', ind.id), ind);
+                }
               }
-              return ind;
-            });
-            setIndicators(updatedList);
-            safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(updatedList));
-            // Sinkronkan pembaruan bobot resmi ke server Firestore jika kuota tersedia
-            if (!firestoreQuotaExceededGlobal) {
-              for (const ind of updatedList) {
-                await safeSetDoc(doc(db, 'indicators', ind.id), { bobot: ind.bobot, nomorSOP: ind.nomorSOP }, { merge: true });
-              }
+              setIndicators(INITIAL_INDICATORS);
+              safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(INITIAL_INDICATORS));
             }
-          } else {
-            setIndicators(indList);
-            safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(indList));
+          } catch {
+            // Keep existing indicators on network error
           }
-        } else {
-          if (!firestoreQuotaExceededGlobal) {
-            for (const ind of INITIAL_INDICATORS) {
-              await safeSetDoc(doc(db, 'indicators', ind.id), ind);
-            }
-          }
-          setIndicators(INITIAL_INDICATORS);
-          safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(INITIAL_INDICATORS));
         }
       },
       (error) => {
@@ -878,10 +1238,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       try {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          return parsed.map((t: Ticket) => ({
-            ...t,
-            kategori: cleanCategory(t.kategori),
-          }));
+          const normalized = parsed.map(normalizeSyncedTicketForRead);
+          let cachedEvals: SamplingEvaluation[] = [];
+          try {
+            const savedEvals = safeStorage.getItem(STORAGE_KEYS.EVALUATIONS);
+            if (savedEvals) {
+              const parsedEvals = JSON.parse(savedEvals);
+              if (Array.isArray(parsedEvals)) {
+                cachedEvals = parsedEvals.map(normalizeSyncedEvaluationForRead);
+              }
+            }
+          } catch {
+            // ignore
+          }
+          const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+          return deduplicateTicketsPrioritizingSampled(normalized, cachedEvals, localDeletes).tickets;
         }
       } catch {
         // fallback
@@ -900,14 +1271,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       doc(db, 'tickets_data', 'current'),
       async (docSnap) => {
         setIsFirebaseConnected(true);
+        isFirebaseConnectedRef.current = true;
         setFirebaseError(null);
-        hasFirebaseTicketsHydratedRef.current = true;
+        if (!docSnap.metadata.fromCache) {
+          hasFirebaseTicketsHydratedRef.current = true;
+        }
         if (!docSnap.exists()) return;
         const data = docSnap.data();
         if (!data) return;
 
         const incomingRev = Number(data.syncRevision || 0);
-        if (incomingRev > 0 && incomingRev < lastFirebaseRevisionRef.current) {
+        const currentRev = Math.max(
+          lastFirebaseRevisionRef.current,
+          Number(latestSheetConfigRef.current?.syncRevision || 0)
+        );
+        if (incomingRev > 0 && incomingRev < currentRev) {
+          return;
+        }
+        if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
           return;
         }
         if (
@@ -923,15 +1304,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const loaded = await loadTicketsFromFirestoreData(data, false);
           if (loaded !== null) {
             if (loaded.length > 0 || data.cleared) {
+              hasFirebaseTicketsHydratedRef.current = true;
               if (data.chunked && data.chunkBatchId) {
                 lastLoadedBatchRef.current = data.chunkBatchId;
               }
               if (incomingRev > lastFirebaseRevisionRef.current) {
                 lastFirebaseRevisionRef.current = incomingRev;
               }
-              setTickets(loaded);
-              latestTicketsRef.current = loaded;
-              safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(loaded));
+              const reconciled = reconcileTicketsWithEvaluations(
+                loaded,
+                latestEvaluationsRef.current,
+                false
+              );
+              setTickets(reconciled);
+              latestTicketsRef.current = reconciled;
+              safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
             }
           }
         } catch (err: any) {
@@ -940,6 +1327,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       },
       (error) => {
         setIsFirebaseConnected(false);
+        isFirebaseConnectedRef.current = false;
         setFirebaseError(error?.message || 'Koneksi Firestore terganggu');
         handleFirestoreError(error, OperationType.GET, 'tickets_data/current');
       }
@@ -953,7 +1341,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed.map(normalizeSyncedEvaluationForRead);
       } catch {
         // fallback
       }
@@ -972,12 +1360,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       (snapshot) => {
         const evalList: SamplingEvaluation[] = [];
         snapshot.forEach((docSnap) => {
-          evalList.push(docSnap.data() as SamplingEvaluation);
+          evalList.push(normalizeSyncedEvaluationForRead(docSnap.data() as SamplingEvaluation));
         });
-        evalList.sort((a, b) => (b.tanggalSampling || '').localeCompare(a.tanggalSampling || ''));
-        setEvaluations(evalList);
-        latestEvaluationsRef.current = evalList;
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evalList));
+        // Avoid wiping cached evaluations if snapshot is transiently empty from local cache before server confirms
+        if (evalList.length === 0 && snapshot.metadata.fromCache && latestEvaluationsRef.current.length > 0) {
+          return;
+        }
+        const mergedEvalList = mergeEvaluationsWithLocal(
+          evalList,
+          latestEvaluationsRef.current,
+          firestoreQuotaExceededGlobal
+        );
+        setEvaluations(mergedEvalList);
+        latestEvaluationsRef.current = mergedEvalList;
+        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(mergedEvalList));
+
+        const reconciledTickets = reconcileTicketsWithEvaluations(
+          latestTicketsRef.current,
+          mergedEvalList,
+          !snapshot.metadata.fromCache
+        );
+        if (reconciledTickets !== latestTicketsRef.current) {
+          latestTicketsRef.current = reconciledTickets;
+          setTickets(reconciledTickets);
+          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciledTickets));
+        }
       },
       (error) => {
         handleFirestoreError(error, 'onSnapshot', 'evaluations');
@@ -992,7 +1399,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed.map(normalizeSyncedCalibrationForRead);
       } catch {
         // fallback
       }
@@ -1011,12 +1418,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       (snapshot) => {
         const calList: CalibrationRecord[] = [];
         snapshot.forEach((docSnap) => {
-          calList.push(docSnap.data() as CalibrationRecord);
+          calList.push(normalizeSyncedCalibrationForRead(docSnap.data() as CalibrationRecord));
         });
-        calList.sort((a, b) => (b.tanggalKalibrasi || '').localeCompare(a.tanggalKalibrasi || ''));
-        setCalibrations(calList);
-        latestCalibrationsRef.current = calList;
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calList));
+        if (calList.length === 0 && snapshot.metadata.fromCache && latestCalibrationsRef.current.length > 0) {
+          return;
+        }
+        const mergedCalList = mergeCalibrationsWithLocal(
+          calList,
+          latestCalibrationsRef.current,
+          firestoreQuotaExceededGlobal
+        );
+        setCalibrations(mergedCalList);
+        latestCalibrationsRef.current = mergedCalList;
+        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCalList));
       },
       (error) => {
         handleFirestoreError(error, 'onSnapshot', 'calibrations');
@@ -1056,11 +1470,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       doc(db, 'config', 'sheetConfig'),
       (docSnap) => {
         setIsFirebaseConnected(true);
+        isFirebaseConnectedRef.current = true;
+        if (!docSnap.metadata.fromCache) {
+          hasFirebaseConfigHydratedRef.current = true;
+        }
         if (!docSnap.exists()) return;
         const cfg = docSnap.data() as GoogleSheetConfig;
         if (!cfg || typeof cfg !== 'object') return;
         const incomingRev = Number(cfg.syncRevision || 0);
-        if (incomingRev > 0 && incomingRev < lastFirebaseRevisionRef.current) {
+        const currentRev = Math.max(
+          lastFirebaseRevisionRef.current,
+          Number(latestSheetConfigRef.current?.syncRevision || 0)
+        );
+        if (incomingRev > 0 && incomingRev < currentRev) {
+          return;
+        }
+        if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
           return;
         }
         if (incomingRev > lastFirebaseRevisionRef.current) {
@@ -1086,8 +1511,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const latestCalibrationsRef = useRef<CalibrationRecord[]>(calibrations);
   const latestSheetConfigRef = useRef<GoogleSheetConfig>(sheetConfig);
   const currentUserRef = useRef<User | null>(currentUser);
-  const lastFirebaseRevisionRef = useRef<number>(Number(sheetConfig?.syncRevision || 0));
+  const lastFirebaseRevisionRef = useRef<number>(0);
   const hasFirebaseTicketsHydratedRef = useRef<boolean>(false);
+  const hasFirebaseConfigHydratedRef = useRef<boolean>(false);
+  const isFirebaseConnectedRef = useRef<boolean>(true);
   const lastLoadedBatchRef = useRef<string>('');
 
   useEffect(() => {
@@ -1127,6 +1554,48 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     topikMasalah: 'all',
   });
 
+  const DEFAULT_SAMPLING_FILTERS: SamplingFilterState = {
+    namaPetugas: 'all',
+    kategori: 'all',
+    pokokMasalah: 'all',
+    topikMasalah: 'all',
+    searchQuery: '',
+  };
+
+  const [samplingFilters, setSamplingFilters] = useState<SamplingFilterState>(() => {
+    const hasSession = Boolean(safeSessionStorage.getItem(STORAGE_KEYS.USER));
+    if (!hasSession) return DEFAULT_SAMPLING_FILTERS;
+    const saved = safeSessionStorage.getItem(STORAGE_KEYS.SAMPLING_FILTERS);
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            namaPetugas: typeof parsed.namaPetugas === 'string' ? parsed.namaPetugas : 'all',
+            kategori: typeof parsed.kategori === 'string' ? parsed.kategori : 'all',
+            pokokMasalah: typeof parsed.pokokMasalah === 'string' ? parsed.pokokMasalah : 'all',
+            topikMasalah: typeof parsed.topikMasalah === 'string' ? parsed.topikMasalah : 'all',
+            searchQuery: typeof parsed.searchQuery === 'string' ? parsed.searchQuery : '',
+          };
+        }
+      } catch {
+        // Ignore parse error
+      }
+    }
+    return DEFAULT_SAMPLING_FILTERS;
+  });
+
+  const resetSamplingFilters = React.useCallback(() => {
+    setSamplingFilters(DEFAULT_SAMPLING_FILTERS);
+    safeSessionStorage.removeItem(STORAGE_KEYS.SAMPLING_FILTERS);
+  }, []);
+
+  useEffect(() => {
+    if (currentUser) {
+      safeSessionStorage.setItem(STORAGE_KEYS.SAMPLING_FILTERS, JSON.stringify(samplingFilters));
+    }
+  }, [samplingFilters, currentUser]);
+
   // Sync currentUser session exclusively to sessionStorage
   useEffect(() => {
     if (currentUser) {
@@ -1135,6 +1604,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeSessionStorage.removeItem(STORAGE_KEYS.USER);
       safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_START);
       safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_EXPIRES);
+      safeSessionStorage.removeItem(STORAGE_KEYS.SAMPLING_FILTERS);
     }
     // Strictly remove user from localStorage to ensure closing browser forces logout
     safeStorage.removeItem(STORAGE_KEYS.USER);
@@ -1226,6 +1696,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         method,
         headers: { 'Content-Type': 'application/json' },
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(10000) : undefined,
       });
       if (!res.ok) {
         console.warn(`[Server API] ${endpoint} returned status ${res.status}`);
@@ -1252,9 +1723,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       lastFirebaseRevisionRef.current
     );
 
-    // Firebase Firestore is authoritative across devices & IPs.
-    // Never allow an older or un-revisioned local server snapshot (data/senada_db.json) to overwrite newer Firebase data.
-    if (hasFirebaseTicketsHydratedRef.current && incomingRev <= currentRev) {
+    const hasIncomingSyncedPayload =
+      (Array.isArray(dbData.tickets) && dbData.tickets.length > 0) ||
+      (Array.isArray(dbData.evaluations) && dbData.evaluations.length > 0) ||
+      (Array.isArray(dbData.calibrations) && dbData.calibrations.length > 0) ||
+      incomingCfg?.status === 'cleared';
+
+    // Never allow a fresh/empty server database snapshot (after redeploy/version update) to overwrite existing synced data
+    if (!hasIncomingSyncedPayload && incomingRev === 0) {
+      return;
+    }
+
+    // Firebase Firestore is authoritative across devices & IPs whenever connected and not quota-exceeded.
+    // Never allow local server snapshot (data/senada_db.json) to overwrite Firebase Firestore data on version/server restarts.
+    const firebaseAuthoritativeReady =
+      !firestoreQuotaExceededGlobal &&
+      isFirebaseConnectedRef.current &&
+      (hasFirebaseTicketsHydratedRef.current || hasFirebaseConfigHydratedRef.current);
+
+    if (firebaseAuthoritativeReady && incomingRev <= currentRev) {
       return;
     }
     if (currentRev > 0 && incomingRev < currentRev) {
@@ -1263,60 +1750,116 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (currentRev > 0 && incomingRev === 0) {
       return;
     }
+    if (!firestoreQuotaExceededGlobal && isFirebaseConnectedRef.current && incomingRev === 0) {
+      return;
+    }
 
-    if (Array.isArray(dbData.users) && dbData.users.length > 0 && !hasFirebaseTicketsHydratedRef.current) {
+    const canHydrateUsersFromServer =
+      Array.isArray(dbData.users) &&
+      dbData.users.length > 0 &&
+      !hasFirebaseTicketsHydratedRef.current &&
+      (firestoreQuotaExceededGlobal || !isFirebaseConnectedRef.current);
+    if (canHydrateUsersFromServer) {
       setUsers(dbData.users);
       safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(dbData.users));
     }
-    if (Array.isArray(dbData.indicators) && dbData.indicators.length > 0 && !hasFirebaseTicketsHydratedRef.current) {
+
+    const canHydrateIndicatorsFromServer =
+      Array.isArray(dbData.indicators) &&
+      dbData.indicators.length > 0 &&
+      !hasFirebaseTicketsHydratedRef.current &&
+      (firestoreQuotaExceededGlobal || !isFirebaseConnectedRef.current);
+    if (canHydrateIndicatorsFromServer) {
       setIndicators(dbData.indicators);
       safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(dbData.indicators));
     }
 
-    const shouldClearFromServer = incomingCfg?.status === 'cleared' && incomingRev >= currentRev;
+    const shouldClearFromServer = incomingCfg?.status === 'cleared' && incomingRev > currentRev;
 
+    if (Array.isArray(dbData.deletedEvaluationIds) && dbData.deletedEvaluationIds.length > 0) {
+      const deletedIdsArr: string[] = (dbData.deletedEvaluationIds as unknown[])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean);
+      const srvDeletedSet = new Set<string>(deletedIdsArr);
+      const localUpserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+      let upsertsChanged = false;
+      for (const delId of srvDeletedSet) {
+        if (localUpserts[delId]) {
+          delete localUpserts[delId];
+          upsertsChanged = true;
+        }
+      }
+      if (upsertsChanged) {
+        writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, localUpserts);
+      }
+      const existingDeletes = new Set<string>(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+      for (const delId of srvDeletedSet) {
+        existingDeletes.add(delId);
+      }
+      writeLocalJson(LOCAL_EVAL_DELETES_KEY, Array.from(existingDeletes).slice(-300));
+    }
+
+    let nextMergedEvals = latestEvaluationsRef.current;
+    if (Array.isArray(dbData.evaluations) && (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal)) {
+      const canApplyServerEvals =
+        incomingRev > currentRev ||
+        (dbData.evaluations.length > 0 && incomingRev >= currentRev) ||
+        (dbData.evaluations.length > 0 && latestEvaluationsRef.current.length === 0) ||
+        shouldClearFromServer;
+      if (canApplyServerEvals) {
+        const normalizedEvals = (dbData.evaluations as SamplingEvaluation[]).map(normalizeSyncedEvaluationForRead);
+        nextMergedEvals = mergeEvaluationsWithLocal(normalizedEvals, latestEvaluationsRef.current, false);
+        setEvaluations(nextMergedEvals);
+        latestEvaluationsRef.current = nextMergedEvals;
+        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextMergedEvals));
+      }
+    }
+    if (Array.isArray(dbData.calibrations) && (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal)) {
+      const canApplyServerCals =
+        incomingRev > currentRev ||
+        (dbData.calibrations.length > 0 && incomingRev >= currentRev) ||
+        (dbData.calibrations.length > 0 && latestCalibrationsRef.current.length === 0) ||
+        shouldClearFromServer;
+      if (canApplyServerCals) {
+        const normalizedCals = (dbData.calibrations as CalibrationRecord[]).map(
+          normalizeSyncedCalibrationForRead
+        );
+        const mergedCals = mergeCalibrationsWithLocal(normalizedCals, latestCalibrationsRef.current, false);
+        setCalibrations(mergedCals);
+        latestCalibrationsRef.current = mergedCals;
+        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCals));
+      }
+    }
     if (Array.isArray(dbData.tickets)) {
       const canApplyServerTickets =
-        (dbData.tickets.length > 0 && incomingRev >= currentRev) ||
-        (latestTicketsRef.current.length === 0 && !hasFirebaseTicketsHydratedRef.current) ||
+        (dbData.tickets.length > 0 && incomingRev > currentRev) ||
+        (dbData.tickets.length > 0 && latestTicketsRef.current.length === 0 && !hasFirebaseTicketsHydratedRef.current) ||
         shouldClearFromServer;
 
       if (canApplyServerTickets) {
-        const cleaned = dbData.tickets.map((t: Ticket) => ({
-          ...t,
-          kategori: cleanCategory(t.kategori),
-        }));
-        setTickets(cleaned);
-        latestTicketsRef.current = cleaned;
-        safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(cleaned));
-      }
-    }
-    if (Array.isArray(dbData.evaluations) && !hasFirebaseTicketsHydratedRef.current) {
-      const canApplyServerEvals =
-        dbData.evaluations.length > 0 ||
-        latestEvaluationsRef.current.length === 0 ||
-        shouldClearFromServer;
-      if (canApplyServerEvals && incomingRev >= currentRev) {
-        setEvaluations(dbData.evaluations);
-        latestEvaluationsRef.current = dbData.evaluations;
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(dbData.evaluations));
-      }
-    }
-    if (Array.isArray(dbData.calibrations) && !hasFirebaseTicketsHydratedRef.current) {
-      const canApplyServerCals =
-        dbData.calibrations.length > 0 ||
-        latestCalibrationsRef.current.length === 0 ||
-        shouldClearFromServer;
-      if (canApplyServerCals && incomingRev >= currentRev) {
-        setCalibrations(dbData.calibrations);
-        latestCalibrationsRef.current = dbData.calibrations;
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(dbData.calibrations));
+        const preserved = reconcileTicketsWithEvaluations(
+          dbData.tickets.map(normalizeSyncedTicketForRead),
+          nextMergedEvals,
+          true
+        );
+        setTickets(preserved);
+        latestTicketsRef.current = preserved;
+        safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(preserved));
+      } else if (nextMergedEvals !== latestEvaluationsRef.current) {
+        const reconciled = reconcileTicketsWithEvaluations(latestTicketsRef.current, nextMergedEvals, true);
+        if (reconciled !== latestTicketsRef.current) {
+          setTickets(reconciled);
+          latestTicketsRef.current = reconciled;
+          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
+        }
       }
     }
     if (incomingCfg && incomingRev > currentRev) {
       const mergedCfg: GoogleSheetConfig = {
         ...currentCfg,
         ...incomingCfg,
+        totalEvaluations: nextMergedEvals.length,
+        totalCalibrations: latestCalibrationsRef.current.length,
       };
       setSheetConfig(mergedCfg);
       latestSheetConfigRef.current = mergedCfg;
@@ -1489,76 +2032,162 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     []
   );
 
+  const pushLocalMutationsToServer = useCallback(async () => {
+    const localUpserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
+    const localCalUpserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
+    const localDeletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
+    const upsertsArr = Object.values(localUpserts);
+    const calUpsertsArr = Object.values(localCalUpserts);
+    if (upsertsArr.length === 0 && calUpsertsArr.length === 0 && localDeletes.length === 0) {
+      return null;
+    }
+    const res = await callServerApi('/merge-local', 'POST', {
+      evaluations: upsertsArr,
+      calibrations: calUpsertsArr,
+      deletedEvaluationIds: localDeletes,
+    });
+    if (res && res.success && res.db) {
+      applyServerDb(res.db);
+    }
+    return res;
+  }, [callServerApi, applyServerDb]);
+
   const syncFirebaseCloudData = useCallback(async (): Promise<{ success: boolean; message: string; count?: number }> => {
     setIsFirebaseSyncing(true);
     setIsHydratingRemoteSync(true);
     try {
+      // Only clear persisted daily write-quota lock automatically after Pacific midnight rollover
+      if (firestoreQuotaExceededGlobal && !isPersistedQuotaExceededToday()) {
+        notifyQuotaExceeded(false);
+      }
+
       // 1. Fetch sheet config directly from Firebase Firestore server
       const cfgRef = doc(db, 'config', 'sheetConfig');
-      const cfgDoc = await getDocFromServer(cfgRef).catch(() => getDoc(cfgRef));
+      let cfgFromServer = true;
+      const cfgDoc = await getDocFromServer(cfgRef).catch(() => {
+        cfgFromServer = false;
+        return getDoc(cfgRef);
+      });
+      if (cfgFromServer) {
+        hasFirebaseConfigHydratedRef.current = true;
+      }
       if (cfgDoc.exists()) {
         const cfg = cfgDoc.data() as GoogleSheetConfig;
         const incomingRev = Number(cfg?.syncRevision || 0);
-        if (incomingRev > lastFirebaseRevisionRef.current) {
-          lastFirebaseRevisionRef.current = incomingRev;
+        const currentLocalRev = Math.max(
+          lastFirebaseRevisionRef.current,
+          Number(latestSheetConfigRef.current?.syncRevision || 0)
+        );
+        if (!firestoreQuotaExceededGlobal || incomingRev > currentLocalRev) {
+          if (cfgFromServer || incomingRev > lastFirebaseRevisionRef.current) {
+            lastFirebaseRevisionRef.current = incomingRev;
+          }
+          setSheetConfig(cfg);
+          latestSheetConfigRef.current = cfg;
+          safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
         }
-        setSheetConfig(cfg);
-        latestSheetConfigRef.current = cfg;
-        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
       }
 
-      // 2. Fetch tickets dataset directly from Firebase Firestore server (inline or chunked)
+      // 2. Fetch evaluations first so ticket reconciliation stays consistent
+      let evalFromServer = true;
+      const evalSnap = await getDocsFromServer(collection(db, 'evaluations')).catch(() => {
+        evalFromServer = false;
+        return getDocs(collection(db, 'evaluations'));
+      });
+      const evalList: SamplingEvaluation[] = [];
+      evalSnap.forEach((d) => evalList.push(normalizeSyncedEvaluationForRead(d.data() as SamplingEvaluation)));
+      let mergedEvalList = latestEvaluationsRef.current;
+      if (evalFromServer || evalList.length > 0) {
+        mergedEvalList = mergeEvaluationsWithLocal(
+          evalList,
+          latestEvaluationsRef.current,
+          firestoreQuotaExceededGlobal
+        );
+        setEvaluations(mergedEvalList);
+        latestEvaluationsRef.current = mergedEvalList;
+        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(mergedEvalList));
+      }
+
+      // 3. Fetch tickets dataset directly from Firebase Firestore server (inline or chunked)
       const ticketsRef = doc(db, 'tickets_data', 'current');
-      const ticketDoc = await getDocFromServer(ticketsRef).catch(() => getDoc(ticketsRef));
-      hasFirebaseTicketsHydratedRef.current = true;
+      let ticketsFromServer = true;
+      const ticketDoc = await getDocFromServer(ticketsRef).catch(() => {
+        ticketsFromServer = false;
+        return getDoc(ticketsRef);
+      });
+      if (ticketsFromServer) {
+        hasFirebaseTicketsHydratedRef.current = true;
+      }
       if (ticketDoc.exists()) {
         const data = ticketDoc.data();
-        const loaded = await loadTicketsFromFirestoreData(data, true);
-        if (loaded !== null && (loaded.length > 0 || data.cleared)) {
-          const rev = Number(data.syncRevision || 0);
-          if (rev > lastFirebaseRevisionRef.current) {
-            lastFirebaseRevisionRef.current = rev;
+        const rev = Number(data.syncRevision || 0);
+        const currentLocalRev = Math.max(
+          lastFirebaseRevisionRef.current,
+          Number(latestSheetConfigRef.current?.syncRevision || 0)
+        );
+        const shouldSkipOldTickets =
+          firestoreQuotaExceededGlobal &&
+          latestTicketsRef.current.length > 0 &&
+          currentLocalRev > rev;
+
+        if (!shouldSkipOldTickets) {
+          const loaded = await loadTicketsFromFirestoreData(data, true);
+          if (loaded !== null && (loaded.length > 0 || (ticketsFromServer && data.cleared))) {
+            hasFirebaseTicketsHydratedRef.current = true;
+            if (rev > lastFirebaseRevisionRef.current) {
+              lastFirebaseRevisionRef.current = rev;
+            }
+            if (data.chunked && data.chunkBatchId) {
+              lastLoadedBatchRef.current = data.chunkBatchId;
+            }
+            const reconciled = reconcileTicketsWithEvaluations(loaded, mergedEvalList, evalFromServer);
+            setTickets(reconciled);
+            latestTicketsRef.current = reconciled;
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
           }
-          if (data.chunked && data.chunkBatchId) {
-            lastLoadedBatchRef.current = data.chunkBatchId;
+        } else {
+          const reconciled = reconcileTicketsWithEvaluations(latestTicketsRef.current, mergedEvalList, evalFromServer);
+          if (reconciled !== latestTicketsRef.current) {
+            setTickets(reconciled);
+            latestTicketsRef.current = reconciled;
+            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
           }
-          setTickets(loaded);
-          latestTicketsRef.current = loaded;
-          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(loaded));
         }
       }
 
-      // 3. Fetch evaluations directly from Firebase Firestore server
-      const evalSnap = await getDocsFromServer(collection(db, 'evaluations')).catch(() =>
-        getDocs(collection(db, 'evaluations'))
-      );
-      const evalList: SamplingEvaluation[] = [];
-      evalSnap.forEach((d) => evalList.push(d.data() as SamplingEvaluation));
-      evalList.sort((a, b) => (b.tanggalSampling || '').localeCompare(a.tanggalSampling || ''));
-      setEvaluations(evalList);
-      latestEvaluationsRef.current = evalList;
-      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evalList));
-
       // 4. Fetch calibrations directly from Firebase Firestore server
-      const calSnap = await getDocsFromServer(collection(db, 'calibrations')).catch(() =>
-        getDocs(collection(db, 'calibrations'))
-      );
+      let calFromServer = true;
+      const calSnap = await getDocsFromServer(collection(db, 'calibrations')).catch(() => {
+        calFromServer = false;
+        return getDocs(collection(db, 'calibrations'));
+      });
       const calList: CalibrationRecord[] = [];
-      calSnap.forEach((d) => calList.push(d.data() as CalibrationRecord));
-      calList.sort((a, b) => (b.tanggalKalibrasi || '').localeCompare(a.tanggalKalibrasi || ''));
-      setCalibrations(calList);
-      latestCalibrationsRef.current = calList;
-      safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calList));
+      calSnap.forEach((d) => calList.push(normalizeSyncedCalibrationForRead(d.data() as CalibrationRecord)));
+      if (calFromServer || calList.length > 0) {
+        const mergedCalList = mergeCalibrationsWithLocal(
+          calList,
+          latestCalibrationsRef.current,
+          firestoreQuotaExceededGlobal
+        );
+        setCalibrations(mergedCalList);
+        latestCalibrationsRef.current = mergedCalList;
+        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCalList));
+      }
 
       setIsFirebaseConnected(true);
+      isFirebaseConnectedRef.current = true;
       setFirebaseError(null);
+
+      // When write quota is exceeded, ensure local QA/device mutations are merged with the shared server DB
       if (firestoreQuotaExceededGlobal) {
-        notifyQuotaExceeded(false);
+        await pushLocalMutationsToServer();
       }
 
       return {
         success: true,
-        message: `Sinkronisasi Firebase berhasil. Data terbaru (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi) telah diperbarui di aplikasi.`,
+        message: firestoreQuotaExceededGlobal
+          ? `Sinkronisasi Mode Lokal & Server berhasil (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi).`
+          : `Sinkronisasi Firebase berhasil. Data terbaru (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi) telah diperbarui di aplikasi.`,
         count: latestTicketsRef.current.length,
       };
     } catch (err: any) {
@@ -1566,7 +2195,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         notifyQuotaExceeded(true);
       }
       setIsFirebaseConnected(false);
+      isFirebaseConnectedRef.current = false;
       setFirebaseError(err?.message || 'Gagal menyinkronkan data dari server Firebase.');
+      await pushLocalMutationsToServer();
       return {
         success: false,
         message: err?.message || 'Gagal menyinkronkan data dari server Firebase.',
@@ -1575,7 +2206,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setIsFirebaseSyncing(false);
       setIsHydratingRemoteSync(false);
     }
-  }, []);
+  }, [pushLocalMutationsToServer]);
 
   const syncFromRemoteConfig = syncFirebaseCloudData;
 
@@ -1599,12 +2230,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [syncFirebaseCloudData]);
 
-  // Secondary Local Server Sync (SSE + Initial Fetch + Periodic Fallback when Firestore quota is reached)
+  // Secondary Local Server Sync (SSE + Fallback only when Firebase is offline or quota exceeded)
   useEffect(() => {
-    // 1. Initial Load from Server (only applied if Firebase has not hydrated newer data)
-    callServerApi('', 'GET').then((res) => {
-      if (res && res.success && res.db) {
-        applyServerDb(res.db);
+    // 1. Merge any device-local mutations first, then load from Server
+    pushLocalMutationsToServer().then((mergeRes) => {
+      if (!mergeRes) {
+        callServerApi('', 'GET').then((res) => {
+          if (res && res.success && res.db) {
+            applyServerDb(res.db);
+          }
+        });
       }
     });
 
@@ -1631,7 +2266,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     // 3. Fallback poll every 10 seconds only when quota exceeded or Firebase offline
     const pollInterval = setInterval(() => {
-      if (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal) {
+      if (!isFirebaseConnectedRef.current || firestoreQuotaExceededGlobal) {
         callServerApi('', 'GET').then((res) => {
           if (res && res.success && res.db) {
             applyServerDb(res.db);
@@ -1646,7 +2281,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       clearInterval(pollInterval);
     };
-  }, [callServerApi, applyServerDb]);
+  }, [callServerApi, applyServerDb, pushLocalMutationsToServer]);
 
   // Total Indicator Weight
   const totalIndicatorWeight = useMemo(() => {
@@ -1711,7 +2346,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     try {
-      await deleteDoc(doc(db, 'users', id));
+      await safeDeleteDoc(doc(db, 'users', id), `users/${id}`);
     } catch (e: any) {
       console.warn('Firestore user delete deferred:', e);
     }
@@ -1722,12 +2357,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setUsers(INITIAL_USERS);
     safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(INITIAL_USERS));
     callServerApi('/users', 'POST', { users: INITIAL_USERS });
+    if (firestoreQuotaExceededGlobal) return;
     try {
       const snap = await getDocs(collection(db, 'users'));
       for (const d of snap.docs) {
-        await deleteDoc(doc(db, 'users', d.id));
+        if (firestoreQuotaExceededGlobal) break;
+        await safeDeleteDoc(doc(db, 'users', d.id), `users/${d.id}`);
       }
       for (const u of INITIAL_USERS) {
+        if (firestoreQuotaExceededGlobal) break;
         await safeSetDoc(doc(db, 'users', u.id), u);
       }
     } catch (e) {
@@ -1902,6 +2540,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeSessionStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(found));
       safeStorage.removeItem(STORAGE_KEYS.USER);
       setCurrentUser(found);
+      resetSamplingFilters();
       setActiveTab('dashboard');
       syncFirebaseCloudData();
       return { success: true };
@@ -1917,6 +2556,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeSessionStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(adminUser));
       safeStorage.removeItem(STORAGE_KEYS.USER);
       setCurrentUser(adminUser);
+      resetSamplingFilters();
       setActiveTab('dashboard');
       syncFirebaseCloudData();
       return { success: true };
@@ -1932,6 +2572,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_START);
     safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_EXPIRES);
     safeStorage.removeItem(STORAGE_KEYS.USER);
+    resetSamplingFilters();
     if (customMessage) {
       setSessionExpiredMessage(customMessage);
     }
@@ -1972,6 +2613,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeSessionStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(targetUser));
       safeStorage.removeItem(STORAGE_KEYS.USER);
       setCurrentUser(targetUser);
+      resetSamplingFilters();
       const roleAllowedTabs: Record<UserRole, string[]> = {
         admin: ['dashboard', 'kalibrasi', 'users-management'],
         pusat: ['dashboard', 'kalibrasi', 'indicators', 'history'],
@@ -2194,13 +2836,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.warn('Server delete indicator error:', srvErr);
     }
 
+    if (firestoreQuotaExceededGlobal) {
+      return { success: true };
+    }
+
     try {
-      await deleteDoc(doc(db, 'indicators', toSafeDocId(id)));
+      await safeDeleteDoc(doc(db, 'indicators', toSafeDocId(id)), `indicators/${id}`);
       const snap = await getDocs(collection(db, 'indicators'));
       for (const d of snap.docs) {
+        if (firestoreQuotaExceededGlobal) break;
         const dData = d.data();
         if (d.id === id || dData.id === id || (targetInd && dData.nama === targetInd.nama)) {
-          await deleteDoc(d.ref);
+          await safeDeleteDoc(d.ref, `indicators/${d.id}`);
         }
       }
       return { success: true };
@@ -2214,6 +2861,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIndicators(INITIAL_INDICATORS);
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(INITIAL_INDICATORS));
     callServerApi('/reset-indicators', 'POST', {});
+    if (firestoreQuotaExceededGlobal) {
+      return { success: true };
+    }
     try {
       const snap = await getDocs(collection(db, 'indicators'));
       const batch = writeBatch(db);
@@ -2227,8 +2877,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       await batch.commit();
       return { success: true };
     } catch (e: any) {
+      if (isQuotaError(e)) {
+        notifyQuotaExceeded(true);
+        return { success: true };
+      }
       console.warn('Reset indicators Firestore deferred:', e);
       for (const ind of INITIAL_INDICATORS) {
+        if (firestoreQuotaExceededGlobal) break;
         await safeSetDoc(doc(db, 'indicators', ind.id), ind);
       }
       return { success: true };
@@ -2302,33 +2957,45 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
       // 2. Save to Firebase Firestore FIRST (chunk-safe for unlimited rows)
-      onProgress?.(90, 'Menyimpan data tiket ke database Firebase Firestore agar terbaca lintas perangkat & IP...');
+      onProgress?.(90, 'Menyimpan data tiket ke database...');
       const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
       const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      if (!firebaseTicketRes.success || !firebaseCfgRes.success) {
+      const savedViaLocalFallback =
+        Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
+
+      if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
         const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
         setIsFirebaseConnected(false);
         setFirebaseError(fbErr);
         throw new Error(`Data berhasil diambil dari Google Sheet (${merged.totalCount} baris), namun gagal tersimpan ke Firebase: ${fbErr}`);
       }
 
-      setIsFirebaseConnected(true);
-      setFirebaseError(null);
+      if (!savedViaLocalFallback) {
+        setIsFirebaseConnected(true);
+        setFirebaseError(null);
+      }
 
-      // 3. Mirror full state to local Express server DB (non-blocking for static/Netlify hosts)
+      // 3. Mirror full state to local Express server DB (essential for local/multi-device fallback & SSE)
       onProgress?.(96, 'Menyelaraskan status sinkronisasi lintas perangkat...');
-      callServerApi('/sync-state', 'POST', {
+      await callServerApi('/sync-state', 'POST', {
         state: {
           tickets: merged.nextTickets,
           sheetConfig: newConfig,
         },
       });
 
-      onProgress?.(100, `Sinkronisasi selesai! ${merged.totalCount} data tersimpan di database Firebase dan langsung dapat diakses perangkat serta IP lain.`);
+      onProgress?.(
+        100,
+        savedViaLocalFallback
+          ? `Sinkronisasi selesai (${merged.totalCount} tiket tersimpan di penyimpanan lokal & server karena kuota Firebase tercapai).`
+          : `Sinkronisasi selesai! ${merged.totalCount} data tersimpan di database Firebase dan langsung dapat diakses perangkat serta IP lain.`
+      );
       return {
         success: true,
-        message: mode === 'use_data'
+        message: savedViaLocalFallback
+          ? `Sinkronisasi berhasil (${merged.totalCount} tiket, ${merged.addedCount} tiket baru). Tersimpan aman di Mode Lokal & Server karena kuota harian tulis Firebase tercapai.`
+          : mode === 'use_data'
           ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket tersimpan di database Firebase (${merged.addedCount} pembaruan) dan langsung dapat diakses oleh perangkat serta IP lain.`
           : `Penambahan data berhasil. ${merged.addedCount} tiket baru tersimpan di database Firebase (total ${merged.totalCount} tiket) dan siap diakses lintas perangkat.`,
         count: merged.totalCount,
@@ -2396,33 +3063,45 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
       // 2. Save to Firebase Firestore FIRST (chunk-safe)
-      onProgress?.(92, 'Menyimpan data tiket ke database Firebase Firestore...');
+      onProgress?.(92, 'Menyimpan data tiket ke database...');
       const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
       const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-      if (!firebaseTicketRes.success || !firebaseCfgRes.success) {
+      const savedViaLocalFallback =
+        Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
+
+      if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
         const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
         setIsFirebaseConnected(false);
         setFirebaseError(fbErr);
         throw new Error(`Data berhasil dibaca dari Excel (${merged.totalCount} baris), namun gagal tersimpan ke Firebase: ${fbErr}`);
       }
 
-      setIsFirebaseConnected(true);
-      setFirebaseError(null);
+      if (!savedViaLocalFallback) {
+        setIsFirebaseConnected(true);
+        setFirebaseError(null);
+      }
 
       // 3. Mirror full state to local server DB if available
-      callServerApi('/sync-state', 'POST', {
+      await callServerApi('/sync-state', 'POST', {
         state: {
           tickets: merged.nextTickets,
           sheetConfig: newConfig,
         },
       });
 
-      onProgress?.(100, `Impor selesai! ${merged.totalCount} data tersimpan di database Firebase.`);
+      onProgress?.(
+        100,
+        savedViaLocalFallback
+          ? `Impor selesai! ${merged.totalCount} data tersimpan di Mode Lokal & Server.`
+          : `Impor selesai! ${merged.totalCount} data tersimpan di database Firebase.`
+      );
 
       return {
         success: true,
-        message: `Impor Excel berhasil (${merged.addedCount} data baru) dan otomatis tersimpan ke database Firebase agar dapat diakses dari IP/perangkat lain.`,
+        message: savedViaLocalFallback
+          ? `Impor Excel berhasil (${merged.addedCount} data baru) dan tersimpan di Mode Lokal & Server karena kuota harian Firebase tercapai.`
+          : `Impor Excel berhasil (${merged.addedCount} data baru) dan otomatis tersimpan ke database Firebase agar dapat diakses dari IP/perangkat lain.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -2483,11 +3162,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setFilters((prev) => ({ ...prev, periode: 'all' }));
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-    onProgress?.(88, 'Menyimpan dataset ke database Firebase Firestore...');
+    onProgress?.(88, 'Menyimpan dataset ke database...');
     const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
     const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
 
-    if (!firebaseTicketRes.success || !firebaseCfgRes.success) {
+    const savedViaLocalFallback =
+      Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
+
+    if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
       const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
       setIsFirebaseConnected(false);
       setFirebaseError(fbErr);
@@ -2498,21 +3180,30 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
     }
 
-    setIsFirebaseConnected(true);
-    setFirebaseError(null);
+    if (!savedViaLocalFallback) {
+      setIsFirebaseConnected(true);
+      setFirebaseError(null);
+    }
 
-    callServerApi('/sync-state', 'POST', {
+    await callServerApi('/sync-state', 'POST', {
       state: {
         tickets: merged.nextTickets,
         sheetConfig: newConfig,
       },
     });
 
-    onProgress?.(100, `Dataset sampel berhasil dimuat dan disimpan ke database Firebase (${merged.totalCount} tiket aktif).`);
+    onProgress?.(
+      100,
+      savedViaLocalFallback
+        ? `Dataset sampel berhasil dimuat (${merged.totalCount} tiket aktif di Mode Lokal & Server).`
+        : `Dataset sampel berhasil dimuat dan disimpan ke database Firebase (${merged.totalCount} tiket aktif).`
+    );
 
     return {
       success: true,
-      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) ke database Firebase untuk akses lintas perangkat.`,
+      message: savedViaLocalFallback
+        ? `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) di Mode Lokal & Server.`
+        : `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) ke database Firebase untuk akses lintas perangkat.`,
       count: merged.totalCount,
     };
   };
@@ -2577,10 +3268,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(nextConfig);
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextConfig));
 
-      // Sinkronkan pembaruan penghapusan ke database Firebase Firestore
+      // Sinkronkan pembaruan penghapusan ke database Firebase Firestore (atau fallback lokal/server saat kuota habis)
       const fbTicketRes = await saveTicketsToFirestore(nextTickets, now, syncRevision);
       const fbCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
-      if (!fbTicketRes.success || !fbCfgRes.success) {
+      const savedViaLocalFallback =
+        Boolean(fbTicketRes.quotaExceeded || fbCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
+
+      if ((!fbTicketRes.success || !fbCfgRes.success) && !savedViaLocalFallback) {
         const fbErr = fbTicketRes.error || fbCfgRes.error || 'Gagal memperbarui penghapusan di Firebase Firestore.';
         setIsFirebaseConnected(false);
         setFirebaseError(fbErr);
@@ -2592,8 +3286,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       }
 
-      setIsFirebaseConnected(true);
-      setFirebaseError(null);
+      if (!savedViaLocalFallback) {
+        setIsFirebaseConnected(true);
+        setFirebaseError(null);
+      }
 
       let serverMessage: string | undefined;
       try {
@@ -2659,11 +3355,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // 2. Sync to Firebase Firestore (chunk-safe) & Backend Server
       const fbRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
-      if (!fbRes.success) {
+      const savedViaLocalFallback = Boolean(fbRes.quotaExceeded || firestoreQuotaExceededGlobal);
+      if (!fbRes.success && !savedViaLocalFallback) {
         return { success: false, count: 0, error: fbRes.error || 'Gagal menyimpan CSV ke Firebase Firestore.' };
       }
 
-      callServerApi('/sync-state', 'POST', {
+      await callServerApi('/sync-state', 'POST', {
         state: { tickets: merged.nextTickets },
       });
 
@@ -2766,8 +3463,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }, 0);
     const nilaiAwal = Math.round((weightedSum / totalBobot) * 10) / 10;
 
-    const samplingId = `SMP-${Date.now().toString().slice(-6)}`;
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const nowMs = Date.now();
+    const samplingId = `SMP-${nowMs}`;
+    const nowStr = formatJakartaTime(new Date(nowMs), 'datetime');
 
     // Resolve petugas team from users list
     const petugasObj = users.find(
@@ -2783,6 +3481,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       qaName: currentUser?.name || '',
       petugasTeam,
       tanggalSampling: nowStr.slice(0, 10),
+      sampledAt: nowStr,
+      sampledAtMs: nowMs,
       scores,
       nilaiAwal,
       catatanAwalQA,
@@ -2803,16 +3503,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     const nextTickets = tickets.map((t) =>
-      t.nomorTiket === ticket.nomorTiket
+      String(t.nomorTiket || '').trim().toLowerCase() === normalizedTicketNo
         ? { ...t, sampled: true, samplingId }
         : t
     );
-    const nextEvaluations = [newEvaluation, ...evaluations];
+    const nextEvaluations = sortEvaluationsBySamplingDateDesc([newEvaluation, ...evaluations]);
 
     latestTicketsRef.current = nextTickets;
     latestEvaluationsRef.current = nextEvaluations;
     setTickets(nextTickets);
     setEvaluations(nextEvaluations);
+    safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(nextTickets));
+    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvaluations));
 
     const evalSyncRev = Date.now();
     const updatedCfg: GoogleSheetConfig = {
@@ -2824,11 +3526,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
     lastFirebaseRevisionRef.current = evalSyncRev;
 
-    callServerApi('/evaluation', 'POST', { evaluation: newEvaluation });
-    safeSetDoc(doc(db, 'evaluations', toSafeDocId(newEvaluation.id)), newEvaluation);
-    saveTicketsToFirestore(nextTickets, nowStr, evalSyncRev);
+    if (firestoreQuotaExceededGlobal) {
+      recordLocalEvalUpsert(newEvaluation);
+    }
+
+    callServerApi('/evaluation', 'POST', { evaluation: newEvaluation }).then((srvRes) => {
+      if (!srvRes) {
+        recordLocalEvalUpsert(newEvaluation);
+      }
+    });
+
+    // Write only the single evaluation document & config summary (skip rewriting full ticket_chunks to save >99% write units)
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(newEvaluation.id)), newEvaluation).then((res) => {
+      if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
+        recordLocalEvalUpsert(newEvaluation);
+        callServerApi('/merge-local', 'POST', { evaluations: [newEvaluation] });
+      }
+    });
     safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
 
     return newEvaluation;
@@ -2884,15 +3601,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         console.warn('Server delete evaluations error:', srvErr);
       }
 
-      // Sync deletion to Firebase Firestore
-      try {
-        for (const ev of toDelete) {
-          await deleteDoc(doc(db, 'evaluations', toSafeDocId(ev.id)));
+      // Sync deletion to Firebase Firestore without rewriting full ticket_chunks
+      if (firestoreQuotaExceededGlobal) {
+        toDelete.forEach((ev) => recordLocalEvalDelete(ev.id));
+        await callServerApi('/merge-local', 'POST', {
+          deletedEvaluationIds: toDelete.map((ev) => ev.id),
+        });
+      } else {
+        try {
+          for (const ev of toDelete) {
+            const delRes = await safeDeleteDoc(doc(db, 'evaluations', toSafeDocId(ev.id)), `evaluations/${ev.id}`);
+            if (delRes.quotaExceeded || firestoreQuotaExceededGlobal) {
+              recordLocalEvalDelete(ev.id);
+            }
+          }
+          await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
+        } catch (fsErr) {
+          console.warn('Firestore delete evaluations error:', fsErr);
         }
-        await saveTicketsToFirestore(remainingTickets, formatJakartaTime(new Date()), deleteRev);
-        await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
-      } catch (fsErr) {
-        console.warn('Firestore delete evaluations error:', fsErr);
       }
 
       return {
@@ -2905,13 +3631,242 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
+  const resetSamplingEvaluation = async (
+    evaluationId: string
+  ): Promise<{ success: boolean; message: string }> => {
+    try {
+      const currentEvals =
+        latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
+      const currentTickets =
+        latestTicketsRef.current.length > 0 ? latestTicketsRef.current : tickets;
+      const currentCals =
+        latestCalibrationsRef.current.length > 0 ? latestCalibrationsRef.current : calibrations;
+
+      const target = currentEvals.find((e) => e.id === evaluationId);
+      if (!target) {
+        return { success: false, message: 'Data hasil sampling tidak ditemukan atau sudah direset.' };
+      }
+
+      const normalizedTicketNo = String(target.nomorTiket || target.ticket?.nomorTiket || '')
+        .trim()
+        .toLowerCase();
+
+      // Rule 1: Calibrated tickets cannot be reset
+      const isCalibrated =
+        Boolean(target.isCalibrated) ||
+        Boolean(target.calibrationId) ||
+        Boolean(target.calibratedBy) ||
+        currentCals.some(
+          (c) =>
+            c.samplingEvaluationId === target.id ||
+            (normalizedTicketNo !== '' &&
+              String(c.nomorTiket || '').trim().toLowerCase() === normalizedTicketNo)
+        );
+      if (isCalibrated) {
+        return {
+          success: false,
+          message: `Tiket ${target.nomorTiket} sudah dikalibrasi sehingga tidak dapat direset.`,
+        };
+      }
+
+      // Rule 2: Tickets past rebuttal period or with final rebuttal decision cannot be reset
+      const deadlineRef = target.rebuttalBaseDate || target.tanggalSampling;
+      const deadlinePassed = isRebuttalDeadlinePassedJakarta(deadlineRef);
+      const isRebuttalFinishedOrDecided =
+        target.status === 'KEPUTUSAN_AKHIR' ||
+        Boolean(target.keputusanAkhir) ||
+        target.status === 'SELESAI_DITERIMA' ||
+        deadlinePassed;
+
+      if (isRebuttalFinishedOrDecided) {
+        return {
+          success: false,
+          message: `Tiket ${target.nomorTiket} sudah selesai masa sanggah atau sudah memiliki nilai akhir sehingga tidak dapat direset.`,
+        };
+      }
+
+      // Rule 3: Remove evaluation & revert matching ticket(s) back to unsampled
+      const remainingEvaluations = currentEvals.filter((e) => e.id !== target.id);
+      let matchedTicket = false;
+      const updatedTickets = currentTickets.map((t) => {
+        const tNo = String(t.nomorTiket || '').trim().toLowerCase();
+        if (t.samplingId === target.id || (normalizedTicketNo !== '' && tNo === normalizedTicketNo)) {
+          matchedTicket = true;
+          const { samplingId: _removed, ...rest } = t;
+          return { ...rest, sampled: false };
+        }
+        return t;
+      });
+
+      const remainingTickets =
+        !matchedTicket && target.ticket
+          ? (() => {
+              const { samplingId: _removed, ...restTicket } = target.ticket;
+              return [{ ...restTicket, sampled: false }, ...updatedTickets];
+            })()
+          : updatedTickets;
+
+      latestEvaluationsRef.current = remainingEvaluations;
+      latestTicketsRef.current = remainingTickets;
+      setEvaluations(remainingEvaluations);
+      setTickets(remainingTickets);
+      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(remainingEvaluations));
+      safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(remainingTickets));
+
+      const resetRev = Date.now();
+      const updatedCfg: GoogleSheetConfig = {
+        ...latestSheetConfigRef.current,
+        totalSyncedRows: remainingTickets.length,
+        totalEvaluations: remainingEvaluations.length,
+        totalCalibrations: currentCals.length,
+        syncRevision: resetRev,
+      };
+      latestSheetConfigRef.current = updatedCfg;
+      setSheetConfig(updatedCfg);
+      safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
+      lastFirebaseRevisionRef.current = resetRev;
+
+      // Rule 4: Persist & broadcast across all users (Server DB + SSE + Firebase Firestore)
+      if (firestoreQuotaExceededGlobal) {
+        recordLocalEvalDelete(target.id);
+      }
+
+      try {
+        await callServerApi('/reset-evaluation', 'POST', { evaluationId: target.id });
+      } catch (srvErr) {
+        console.warn('Server reset evaluation error:', srvErr);
+      }
+
+      try {
+        const delRes = await safeDeleteDoc(doc(db, 'evaluations', toSafeDocId(target.id)), `evaluations/${target.id}`);
+        if (delRes.quotaExceeded || firestoreQuotaExceededGlobal) {
+          recordLocalEvalDelete(target.id);
+          await callServerApi('/merge-local', 'POST', { deletedEvaluationIds: [target.id] });
+        } else {
+          await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
+        }
+      } catch (fsErr) {
+        console.warn('Firestore reset evaluation error:', fsErr);
+      }
+
+      return {
+        success: true,
+        message: `Hasil sampling tiket ${target.nomorTiket} berhasil direset. Tiket kini berstatus belum sampling untuk semua user.`,
+      };
+    } catch (e: any) {
+      return { success: false, message: e?.message || 'Gagal mereset hasil sampling tiket.' };
+    }
+  };
+
+  const deduplicateExistingTickets = async (): Promise<{
+    success: boolean;
+    removedCount: number;
+    keptSampledCount: number;
+    totalCount: number;
+    message: string;
+  }> => {
+    try {
+      const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+      const evalRes = deduplicateEvaluationsByTicketNumber(latestEvaluationsRef.current, localDeletes);
+      const ticketRes = deduplicateTicketsPrioritizingSampled(
+        latestTicketsRef.current,
+        evalRes.evaluations,
+        localDeletes
+      );
+
+      if (evalRes.removedCount > 0) {
+        const sortedEvals = sortEvaluationsBySamplingDateDesc(evalRes.evaluations);
+        latestEvaluationsRef.current = sortedEvals;
+        setEvaluations(sortedEvals);
+        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(sortedEvals));
+      }
+
+      if (ticketRes.changed || ticketRes.removedCount > 0) {
+        const now = formatJakartaTime(new Date());
+        const dedupeRev = Date.now();
+        safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(dedupeRev));
+        lastFirebaseRevisionRef.current = dedupeRev;
+
+        const updatedCfg: GoogleSheetConfig = {
+          ...latestSheetConfigRef.current,
+          totalSyncedRows: ticketRes.tickets.length,
+          totalEvaluations: latestEvaluationsRef.current.length,
+          totalCalibrations: latestCalibrationsRef.current.length,
+          syncRevision: dedupeRev,
+        };
+
+        latestTicketsRef.current = ticketRes.tickets;
+        setTickets(ticketRes.tickets);
+        safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(ticketRes.tickets));
+        latestSheetConfigRef.current = updatedCfg;
+        setSheetConfig(updatedCfg);
+        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
+
+        try {
+          await callServerApi('/deduplicate-tickets', 'POST', {});
+          await callServerApi('/sync-state', 'POST', {
+            state: {
+              tickets: ticketRes.tickets,
+              evaluations: latestEvaluationsRef.current,
+              sheetConfig: updatedCfg,
+            },
+          });
+        } catch (srvErr) {
+          console.warn('Server deduplicate tickets sync warning:', srvErr);
+        }
+
+        if (!firestoreQuotaExceededGlobal) {
+          try {
+            await saveTicketsToFirestore(ticketRes.tickets, now, dedupeRev);
+            await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
+          } catch (fsErr) {
+            console.warn('Firestore deduplicate tickets deferred:', fsErr);
+          }
+        }
+      } else {
+        try {
+          await callServerApi('/deduplicate-tickets', 'POST', {});
+        } catch {
+          // ignore
+        }
+      }
+
+      const message =
+        ticketRes.removedCount > 0
+          ? ticketRes.keptSampledCount > 0
+            ? `Berhasil menghapus ${ticketRes.removedCount} data duplikat (${ticketRes.duplicateGroupsCount} nomor tiket ganda). Data yang sudah disampling (${ticketRes.keptSampledCount} tiket) diprioritaskan tetap dipertahankan. Total unik: ${ticketRes.tickets.length} tiket.`
+            : `Berhasil menghapus ${ticketRes.removedCount} data duplikat (${ticketRes.duplicateGroupsCount} nomor tiket ganda). Total unik saat ini: ${ticketRes.tickets.length} tiket.`
+          : `Pengecekan selesai: seluruh ${ticketRes.tickets.length} tiket sudah memiliki nomor tiket unik (tidak ditemukan duplikat).`;
+
+      return {
+        success: true,
+        removedCount: ticketRes.removedCount,
+        keptSampledCount: ticketRes.keptSampledCount,
+        totalCount: ticketRes.tickets.length,
+        message,
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        removedCount: 0,
+        keptSampledCount: 0,
+        totalCount: latestTicketsRef.current.length,
+        message: e?.message || 'Gagal memeriksa data duplikat.',
+      };
+    }
+  };
+
   const importEvaluationsFromExcel = async (
     file: File,
     onProgress?: (percent: number, stepText: string) => void
   ): Promise<{ success: boolean; message: string; count?: number; error?: string }> => {
+    const yieldFrame = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
     try {
-      onProgress?.(20, 'Membaca berkas Excel history & nilai akhir...');
+      onProgress?.(5, 'Membaca berkas Excel dari perangkat...');
+      await yieldFrame();
       const arrayBuffer = await file.arrayBuffer();
+      onProgress?.(12, 'Mengekstrak lembar kerja Excel...');
+      await yieldFrame();
 
       const parseDelimitedText = (rawText: string): any[][] => {
         const text = rawText.replace(/^\uFEFF/, '').trim();
@@ -2997,6 +3952,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         | 'isiJawaban'
         | 'rating'
         | 'namaPetugas'
+        | 'interaksi'
         | 'petugasTeam'
         | 'qaName'
         | 'nilaiAwal'
@@ -3076,6 +4032,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
         if (clean === 'rating' || clean === 'ratingpeserta' || clean.includes('bintang')) {
           return 'rating';
+        }
+        if (
+          clean === 'interaksi' ||
+          clean === 'interkasi' ||
+          ((clean.includes('interaksi') || clean.includes('interkasi')) &&
+            !clean.includes('tanggal') &&
+            !clean.includes('tgl')) ||
+          clean === 'kanal' ||
+          clean === 'channel'
+        ) {
+          return 'interaksi';
         }
         if (clean === 'timpetugas' || clean === 'tim' || clean === 'team' || clean === 'kelompoktim') {
           return 'petugasTeam';
@@ -3184,7 +4151,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const decodedText = new TextDecoder('utf-8').decode(arrayBuffer);
         rows = parseDelimitedText(decodedText);
       } else {
-        const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: false });
+        const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellNF: true, cellText: true });
         if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
           return { success: false, message: 'File Excel tidak memiliki lembar kerja (sheet).' };
         }
@@ -3195,7 +4162,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         for (const sName of workbook.SheetNames) {
           const sObj = workbook.Sheets[sName];
-          const sRows: any[][] = XLSX.utils.sheet_to_json(sObj, { header: 1, defval: '' });
+          const sRows: any[][] = sheetToRowsPreservingText(sObj);
           if (!sRows || sRows.length < 2) continue;
           let sheetBestHeaderScore = 0;
           for (let r = 0; r < Math.min(10, sRows.length); r++) {
@@ -3225,7 +4192,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         rows =
           bestSheetRows.length >= 2
             ? bestSheetRows
-            : XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, defval: '' });
+            : sheetToRowsPreservingText(workbook.Sheets[workbook.SheetNames[0]]);
 
         // Fallback if a CSV/TSV file with .xls/.csv content collapsed into a single column
         if (
@@ -3372,10 +4339,173 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const defaultQaUser = users.find((u) => u.role === 'qa');
       const uploadTodayStr = formatJakartaTime(new Date()).slice(0, 10);
 
+      // Read latest authoritative evaluations & tickets so previously sampled dates are never lost
+      const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
+      const baseEvaluations = deduplicateEvaluationsByTicketNumber(
+        latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations,
+        localDeletes
+      ).evaluations;
+      const baseTickets =
+        latestTicketsRef.current.length > 0 ? latestTicketsRef.current : tickets;
+
+      // Track already-sampled ticket numbers & in-file ticket numbers to guarantee zero duplicates
+      const existingEvalTicketSet = new Set<string>(
+        baseEvaluations
+          .map((e) => normalizeTicketNumberKey(e.nomorTiket || e.ticket?.nomorTiket))
+          .filter(Boolean)
+      );
+      const seenImportedTicketSet = new Set<string>();
+      let skippedExistingCount = 0;
+      let skippedDuplicateInFileCount = 0;
+
+      // Precompute indicator metadata and helper parsers outside the row loop for high speed
+      const totalBobot = activeIndicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
+      const indicatorWeightMap = new Map<string, number>(
+        activeIndicators.map((i) => [i.id, Number(i.bobot) || 0])
+      );
+
+      const inferClosestNilai = (pctVal: number, options: IndicatorNilaiOption[]): IndicatorNilaiKey => {
+        const numericOpts = options.filter((o) => o.nilai !== 'N/A');
+        const candidates = numericOpts.length > 0 ? numericOpts : options;
+        let best = candidates[0];
+        let minDiff = Infinity;
+        for (let k = 0; k < candidates.length; k++) {
+          const opt = candidates[k];
+          const diff = Math.abs(getOptionPercentage(opt) - pctVal);
+          if (diff < minDiff) {
+            minDiff = diff;
+            best = opt;
+          }
+        }
+        return best?.nilai || '3';
+      };
+
+      const precomputedIndicators = activeIndicators.map((ind) => {
+        const options: IndicatorNilaiOption[] =
+          ind.pilihanNilai && ind.pilihanNilai.length > 0 ? ind.pilihanNilai : DEFAULT_NILAI_OPTIONS;
+        const optByKey = new Map<IndicatorNilaiKey, IndicatorNilaiOption>(
+          options.map((o) => [o.nilai, o])
+        );
+        const defaultOpt = optByKey.get('3') || options[options.length - 1];
+        return {
+          ind,
+          options,
+          optByKey,
+          defaultNilai: (defaultOpt?.nilai || '3') as IndicatorNilaiKey,
+          defaultScore: defaultOpt ? getOptionPercentage(defaultOpt) : 100,
+          colIdx: indicatorColMap.get(ind.id),
+          isPercentCol: indicatorPercentScale.get(ind.id) ?? false,
+        };
+      });
+
+      const parseDmyDate = (val: any): string => {
+        if (!val) return new Date().toISOString().slice(0, 10);
+        if (val instanceof Date && !isNaN(val.getTime())) {
+          const y = val.getFullYear();
+          const m = String(val.getMonth() + 1).padStart(2, '0');
+          const d = String(val.getDate()).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        if (typeof val === 'number') {
+          try {
+            const parsed = XLSX.SSF.parse_date_code(val);
+            if (parsed) {
+              const y = parsed.y;
+              const m = String(parsed.m).padStart(2, '0');
+              const d = String(parsed.d).padStart(2, '0');
+              return `${y}-${m}-${d}`;
+            }
+          } catch {
+            const date = new Date(Math.round((val - 25569) * 86400 * 1000));
+            if (!isNaN(date.getTime())) return date.toISOString().slice(0, 10);
+          }
+        }
+        const str = String(val).trim();
+        const matchDmy = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+        if (matchDmy) {
+          let p1 = Number(matchDmy[1]);
+          let p2 = Number(matchDmy[2]);
+          const y = matchDmy[3];
+          if (p2 > 12 && p1 <= 12) {
+            const tmp = p1;
+            p1 = p2;
+            p2 = tmp;
+          }
+          const d = String(Math.min(31, Math.max(1, p1))).padStart(2, '0');
+          const m = String(Math.min(12, Math.max(1, p2))).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+          return str.slice(0, 10);
+        }
+        const parsed = new Date(str);
+        if (!isNaN(parsed.getTime())) {
+          return formatJakartaTime(parsed, 'date');
+        }
+        return formatJakartaTime(new Date(), 'date');
+      };
+
+      const parseDmyDateTime = (val: any): { date: string; time: string } => {
+        if (!val) return { date: formatJakartaTime(new Date(), 'date'), time: '' };
+        if (val instanceof Date && !isNaN(val.getTime())) {
+          const full = formatJakartaTime(val, 'datetime');
+          return { date: full.slice(0, 10), time: full.slice(11, 19) };
+        }
+        if (typeof val === 'number') {
+          try {
+            const parsed = XLSX.SSF.parse_date_code(val);
+            if (parsed) {
+              const date = `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+              const hasTime = (val % 1) !== 0 || parsed.H > 0 || parsed.M > 0 || parsed.S > 0;
+              const time = hasTime
+                ? `${String(parsed.H || 0).padStart(2, '0')}:${String(parsed.M || 0).padStart(2, '0')}:${String(parsed.S || 0).padStart(2, '0')}`
+                : '';
+              return { date, time };
+            }
+          } catch {
+            const dateObj = new Date(Math.round((val - 25569) * 86400 * 1000));
+            if (!isNaN(dateObj.getTime())) {
+              return { date: formatJakartaTime(dateObj, 'date'), time: '' };
+            }
+          }
+        }
+        const str = String(val).trim();
+        if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(str)) {
+          const parsedMs = Date.parse(str);
+          if (!Number.isNaN(parsedMs)) {
+            const full = formatJakartaTime(new Date(parsedMs), 'datetime');
+            return { date: full.slice(0, 10), time: full.slice(11, 19) };
+          }
+        }
+        const timeMatch = str.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+        const time = timeMatch
+          ? `${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}:${(timeMatch[3] || '00').padStart(2, '0')}`
+          : '';
+        const matchDmy = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+        if (matchDmy) {
+          const d = matchDmy[1].padStart(2, '0');
+          const m = matchDmy[2].padStart(2, '0');
+          const y = matchDmy[3];
+          return { date: `${y}-${m}-${d}`, time };
+        }
+        if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+          return { date: str.slice(0, 10), time };
+        }
+        const parsed = new Date(str);
+        if (!isNaN(parsed.getTime())) {
+          return { date: formatJakartaTime(parsed, 'date'), time };
+        }
+        return { date: formatJakartaTime(new Date(), 'date'), time: '' };
+      };
+
+      const importBatchTs = Date.now();
       const newEvaluations: SamplingEvaluation[] = [];
       const newTickets: Ticket[] = [];
       const dataStartRow = headerRowIndex + 1;
       const totalRows = Math.max(1, rows.length - dataStartRow);
+
+      onProgress?.(22, `Memproses ${totalRows} baris data Excel...`);
+      await yieldFrame();
 
       for (let r = dataStartRow; r < rows.length; r++) {
         const row = rows[r];
@@ -3384,9 +4514,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         const dataIndex = r - dataStartRow + 1;
-        const pct = Math.min(85, 20 + Math.round((dataIndex / totalRows) * 60));
-        if (dataIndex % 5 === 0 || dataIndex === 1) {
+        if (dataIndex % 40 === 0 || dataIndex === 1) {
+          const pct = Math.min(84, 22 + Math.round((dataIndex / totalRows) * 62));
           onProgress?.(pct, `Memproses baris ${dataIndex} dari ${totalRows} (Menghitung nilai indikator)...`);
+          await yieldFrame();
         }
 
         const getCell = (colIdx: number | undefined): any =>
@@ -3399,62 +4530,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           return s === '' ? fallback : s;
         };
 
-        // Helper to parse dd/mm/yyyy or excel date
-        const parseDmyDate = (val: any): string => {
-          if (!val) return new Date().toISOString().slice(0, 10);
-          if (val instanceof Date && !isNaN(val.getTime())) {
-            const y = val.getFullYear();
-            const m = String(val.getMonth() + 1).padStart(2, '0');
-            const d = String(val.getDate()).padStart(2, '0');
-            return `${y}-${m}-${d}`;
-          }
-          if (typeof val === 'number') {
-            try {
-              const parsed = XLSX.SSF.parse_date_code(val);
-              if (parsed) {
-                const y = parsed.y;
-                const m = String(parsed.m).padStart(2, '0');
-                const d = String(parsed.d).padStart(2, '0');
-                return `${y}-${m}-${d}`;
-              }
-            } catch {
-              const date = new Date(Math.round((val - 25569) * 86400 * 1000));
-              if (!isNaN(date.getTime())) return date.toISOString().slice(0, 10);
-            }
-          }
-          const str = String(val).trim();
-          const matchDmy = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
-          if (matchDmy) {
-            let p1 = Number(matchDmy[1]);
-            let p2 = Number(matchDmy[2]);
-            const y = matchDmy[3];
-            // If month > 12 (MM/DD/YYYY input), swap day and month cleanly
-            if (p2 > 12 && p1 <= 12) {
-              const tmp = p1;
-              p1 = p2;
-              p2 = tmp;
-            }
-            const d = String(Math.min(31, Math.max(1, p1))).padStart(2, '0');
-            const m = String(Math.min(12, Math.max(1, p2))).padStart(2, '0');
-            return `${y}-${m}-${d}`;
-          }
-          if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
-            return str.slice(0, 10);
-          }
-          const parsed = new Date(str);
-          if (!isNaN(parsed.getTime())) {
-            return parsed.toISOString().slice(0, 10);
-          }
-          return new Date().toISOString().slice(0, 10);
-        };
-
-        const rawNomorTiket = readStr(colMap.nomorTiket);
+        const rawNomorTiket = cleanTicketNumberText(getCell(colMap.nomorTiket));
         const nomorTiket =
           rawNomorTiket || `TKT-${new Date().getFullYear()}-${String(dataIndex).padStart(4, '0')}`;
+        const normTicketKey = normalizeTicketNumberKey(nomorTiket);
+
+        // Preserve existing sampled data intact & never allow duplicate nomorTiket
+        if (normTicketKey && existingEvalTicketSet.has(normTicketKey)) {
+          skippedExistingCount++;
+          continue;
+        }
+        if (normTicketKey && seenImportedTicketSet.has(normTicketKey)) {
+          skippedDuplicateInFileCount++;
+          continue;
+        }
+        if (normTicketKey) {
+          seenImportedTicketSet.add(normTicketKey);
+        }
+
         const rawTanggalTiket = getCell(colMap.tanggalTiket);
         const rawTanggalSampling = getCell(colMap.tanggalSampling);
         const tanggalTiket = parseDmyDate(rawTanggalTiket || rawTanggalSampling);
-        const tanggalSampling = parseDmyDate(rawTanggalSampling || rawTanggalTiket);
+        const samplingDt = parseDmyDateTime(rawTanggalSampling || rawTanggalTiket);
+        const tanggalSampling = samplingDt.date;
+        const sampledTime = samplingDt.time || '09:00:00';
+        const sampledAt = `${tanggalSampling} ${sampledTime}`;
+        const sampledAtMs = parseSamplingDateTimeToMs(sampledAt);
         const kategori = cleanCategory(readStr(colMap.kategori, 'Informasi'));
         const pokokMasalah = readStr(colMap.pokokMasalah, 'Pelayanan Faskes');
         const topikMasalah = readStr(colMap.topikMasalah, 'Layanan Umum');
@@ -3462,40 +4563,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const isiJawaban = readStr(colMap.isiJawaban, 'Jawaban petugas dari upload history.');
         const rating = normalizeRating(getCell(colMap.rating));
         const namaPetugas = readStr(colMap.namaPetugas, 'Petugas Layanan');
+        const interaksi = readStr(colMap.interaksi, '');
         const fallbackQaName =
           currentUser?.role === 'qa' && currentUser?.name
             ? currentUser.name
             : defaultQaUser?.name || currentUser?.name || 'Quality Assurance';
         const qaName = readStr(colMap.qaName, fallbackQaName);
 
-        const inferClosestNilai = (pctVal: number, options: IndicatorNilaiOption[]): IndicatorNilaiKey => {
-          const numericOpts = options.filter((o) => o.nilai !== 'N/A');
-          const candidates = numericOpts.length > 0 ? numericOpts : options;
-          let best = candidates[0];
-          let minDiff = Infinity;
-          candidates.forEach((opt) => {
-            const diff = Math.abs(getOptionPercentage(opt) - pctVal);
-            if (diff < minDiff) {
-              minDiff = diff;
-              best = opt;
-            }
-          });
-          return best?.nilai || '3';
-        };
+        const scores: IndicatorScore[] = precomputedIndicators.map((meta) => {
+          const { ind, options, optByKey, defaultNilai, defaultScore, colIdx, isPercentCol } = meta;
+          let selectedNilai: IndicatorNilaiKey = defaultNilai;
+          let scoreNum = defaultScore;
 
-        const scores: IndicatorScore[] = activeIndicators.map((ind) => {
-          const options: IndicatorNilaiOption[] =
-            ind.pilihanNilai && ind.pilihanNilai.length > 0 ? ind.pilihanNilai : DEFAULT_NILAI_OPTIONS;
-          const optByKey = new Map<IndicatorNilaiKey, IndicatorNilaiOption>(
-            options.map((o) => [o.nilai, o])
-          );
-          const defaultOpt = optByKey.get('3') || options[options.length - 1];
-          let selectedNilai: IndicatorNilaiKey = defaultOpt?.nilai || '3';
-          let scoreNum = defaultOpt ? getOptionPercentage(defaultOpt) : 100;
-
-          const colIdx = indicatorColMap.get(ind.id);
           const cellVal = getCell(colIdx);
-          const isPercentCol = indicatorPercentScale.get(ind.id) ?? false;
 
           if (cellVal !== undefined && cellVal !== '' && cellVal !== null) {
             const rawStr = String(cellVal).trim();
@@ -3552,11 +4632,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const catatan =
           rawCatatan && rawCatatan !== '-' ? rawCatatan : 'Diimpor dari Excel History & Nilai Akhir.';
 
-        const totalBobot = activeIndicators.reduce((acc, i) => acc + (Number(i.bobot) || 0), 0) || 100;
-        const weightedSum = scores.reduce((acc, s) => {
-          const ind = activeIndicators.find((i) => i.id === s.indicatorId);
-          return acc + s.score * (ind?.bobot || 0);
-        }, 0);
+        const weightedSum = scores.reduce(
+          (acc, s) => acc + s.score * (indicatorWeightMap.get(s.indicatorId) || 0),
+          0
+        );
         const computedScore = Math.round((weightedSum / totalBobot) * 10) / 10;
 
         const rawNilaiAwal = getCell(colMap.nilaiAwal);
@@ -3587,7 +4666,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         // Pastikan namaPetugas terdata di user list & server Firestore
         let petugasObj = userMapByName.get(normalizedNamaPetugasKey);
         if (!petugasObj && namaPetugas.trim() !== '') {
-          const generatedId = `USR-P-${Date.now().toString().slice(-4)}-${r}`;
+          const generatedId = `USR-P-${String(importBatchTs).slice(-4)}-${r}`;
           const cleanUser = namaPetugas.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 15) || `petugas${r}`;
           petugasObj = {
             id: generatedId,
@@ -3619,7 +4698,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         // Pastikan qaName terdata di user list & server Firestore
         let qaObj = userMapByName.get(normalizedQaKey);
         if (!qaObj && qaName.trim() !== '') {
-          const generatedQaId = `USR-QA-${Date.now().toString().slice(-4)}-${r}`;
+          const generatedQaId = `USR-QA-${String(importBatchTs).slice(-4)}-${r}`;
           const cleanQa = qaName.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 15) || `qa${r}`;
           qaObj = {
             id: generatedQaId,
@@ -3640,7 +4719,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           (rawTimPetugas && rawTimPetugas !== '-' ? formatTeamLabel(rawTimPetugas) : '') ||
           formatTeamLabel(petugasObj?.team) ||
           'TIM 1';
-        const samplingId = `SMP-IMP-${Date.now()}-${r}`;
+        const samplingId = `SMP-IMP-${importBatchTs}-${r}`;
 
         const ticket: Ticket = {
           nomorTiket,
@@ -3652,6 +4731,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           isiJawaban,
           rating,
           namaPetugas: petugasObj?.name || namaPetugas,
+          interaksi,
           sampled: true,
           samplingId,
         };
@@ -3698,8 +4778,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             }
           : undefined;
 
-        // Default status for uploaded Excel History & Nilai tickets is MENUNGGU_REVIEW_PETUGAS
-        // so Petugas can review & submit sanggahan via the existing workflow and Team Leader can monitor per team.
         const resolvedStatus: SamplingEvaluation['status'] =
           rawStatus === 'KEPUTUSAN_AKHIR' ||
           rawStatus === 'PROSES_SANGGAHAN' ||
@@ -3717,7 +4795,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         const historyLogs: AuditLog[] = [
           {
-            timestamp: `${tanggalSampling} 09:00:00`,
+            timestamp: sampledAt,
             actor: qaDisplayName,
             role: 'Quality Assurance',
             action:
@@ -3767,6 +4845,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           qaName: qaDisplayName,
           petugasTeam,
           tanggalSampling,
+          sampledAt,
+          sampledAtMs,
           ...(resolvedStatus === 'MENUNGGU_REVIEW_PETUGAS' ? { rebuttalBaseDate: uploadTodayStr } : {}),
           scores,
           nilaiAwal,
@@ -3783,34 +4863,35 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         newTickets.push(ticket);
       }
 
+      const totalSkippedDup = skippedExistingCount + skippedDuplicateInFileCount;
+
       if (newEvaluations.length === 0) {
+        onProgress?.(100, 'Pengecekan selesai.');
+        if (totalSkippedDup > 0) {
+          return {
+            success: true,
+            count: 0,
+            message: `Tidak ada data baru yang ditambahkan karena seluruh ${totalSkippedDup} nomor tiket pada berkas Excel sudah ada/sudah pernah disampling sebelumnya. Data yang sudah disampling tetap dipertahankan tanpa duplikasi.`,
+          };
+        }
         return { success: false, message: 'Tidak ada baris data valid yang ditemukan pada file Excel.' };
       }
 
-      onProgress?.(90, 'Menyimpan data evaluasi & tiket ke server...');
+      onProgress?.(88, `Menyimpan ${newEvaluations.length} data baru & menjaga data sampling sebelumnya...`);
+      await yieldFrame();
 
-      // Deduplicate by id and nomorTiket so re-uploading a template replaces matching ticket evaluations cleanly
-      const importedTicketSet = new Set(
-        newEvaluations.map((ne) => ne.nomorTiket.trim().toLowerCase()).filter(Boolean)
-      );
-      const importedIdSet = new Set(newEvaluations.map((ne) => ne.id));
-      const replacedEvaluations = evaluations.filter(
-        (e) =>
-          !importedIdSet.has(e.id) &&
-          importedTicketSet.has(String(e.nomorTiket || '').trim().toLowerCase())
-      );
-      const updatedEvals = [
+      // Merge cleanly: keep ALL existing sampled evaluations intact + append new non-duplicate evaluations
+      const updatedEvals = sortEvaluationsBySamplingDateDesc([
+        ...baseEvaluations,
         ...newEvaluations,
-        ...evaluations.filter(
-          (e) =>
-            !importedIdSet.has(e.id) &&
-            !importedTicketSet.has(String(e.nomorTiket || '').trim().toLowerCase())
-        ),
-      ];
+      ]);
 
-      const ticketMap = new Map(tickets.map((t) => [t.nomorTiket, t]));
-      newTickets.forEach((t) => ticketMap.set(t.nomorTiket, t));
-      const allUpdatedTickets = Array.from(ticketMap.values());
+      // Deduplicate tickets prioritizing already-sampled records & updated evaluations
+      const allUpdatedTickets = deduplicateTicketsPrioritizingSampled(
+        [...baseTickets, ...newTickets],
+        updatedEvals,
+        localDeletes
+      ).tickets;
 
       const updatedUserById = new Map(updatedUsersToSave.map((u) => [u.id, u]));
       const mergedExistingUsers = users.map((u) => updatedUserById.get(u.id) || u);
@@ -3820,6 +4901,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const now = formatJakartaTime(new Date());
       const syncRevision = Date.now();
       safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
+      lastFirebaseRevisionRef.current = syncRevision;
+      hasFirebaseTicketsHydratedRef.current = true;
+
       const dates = allUpdatedTickets.map((t: Ticket) => t.tanggalTiket).filter(Boolean).sort();
       const minDate = dates[0] || '';
       const maxDate = dates[dates.length - 1] || '';
@@ -3838,7 +4922,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         syncedBy: currentUser?.name || currentUser?.username || 'QA',
       };
 
-      // 1. Update local React state & localStorage immediately
+      // 1. Update local React state, localStorage, and local upsert guard immediately (protects against onSnapshot overwrites)
+      recordLocalEvalUpsertsBatch(newEvaluations);
+
       latestEvaluationsRef.current = updatedEvals;
       setEvaluations(updatedEvals);
       safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(updatedEvals));
@@ -3857,55 +4943,60 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(allUpdatedUsers));
       }
 
-      // 2. Persist FULL merged state to server backend database so polling & SSE preserve it across all devices/IPs
+      onProgress?.(93, 'Menyelaraskan data dengan server aplikasi...');
+
+      // 2. Persist merged state to Express server DB (non-destructive merge on evaluations)
       try {
-        await callServerApi('/sync-state', 'POST', {
-          state: {
-            evaluations: updatedEvals,
-            tickets: allUpdatedTickets,
-            sheetConfig: newConfig,
-            ...(usersToPersistFirestore.length > 0 ? { users: allUpdatedUsers } : {}),
-          },
-        });
+        await Promise.all([
+          callServerApi('/sync-state', 'POST', {
+            state: {
+              evaluations: updatedEvals,
+              tickets: allUpdatedTickets,
+              sheetConfig: newConfig,
+              ...(usersToPersistFirestore.length > 0 ? { users: allUpdatedUsers } : {}),
+            },
+          }),
+          callServerApi('/merge-local', 'POST', {
+            evaluations: newEvaluations,
+          }),
+        ]);
       } catch (srvErr) {
         console.warn('Server sync error during import evaluations:', srvErr);
       }
 
-      onProgress?.(95, 'Menyimpan data ke server Firebase Firestore...');
+      onProgress?.(97, 'Menyimpan ke database cloud...');
 
-      // 3. Persist evaluations, tickets, new/updated users, and config to Firestore
-      try {
-        lastFirebaseRevisionRef.current = syncRevision;
-        hasFirebaseTicketsHydratedRef.current = true;
-        if (!firestoreQuotaExceededGlobal && usersToPersistFirestore.length > 0) {
-          const userBatchItems = usersToPersistFirestore.map((u) => ({
-            path: 'users',
-            id: u.id,
-            data: u,
-          }));
-          await batchSetDocs(userBatchItems);
+      // 3. Persist to Firestore with bounded timeout so quota backoff never hangs the upload UI
+      let firestoreSaved = false;
+      if (!firestoreQuotaExceededGlobal) {
+        try {
+          const firestoreWork = (async () => {
+            if (usersToPersistFirestore.length > 0) {
+              await batchSetDocs(
+                usersToPersistFirestore.map((u) => ({ path: 'users', id: u.id, data: u }))
+              );
+            }
+            if (newEvaluations.length > 0) {
+              await batchSetDocs(
+                newEvaluations.map((ev) => ({ path: 'evaluations', id: ev.id, data: ev }))
+              );
+            }
+            await saveTicketsToFirestore(allUpdatedTickets, now, syncRevision);
+            await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+            return !firestoreQuotaExceededGlobal;
+          })();
+
+          const timeoutRes = await Promise.race([
+            firestoreWork.then((ok) => (ok ? 'ok' : 'quota')),
+            new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8000)),
+          ]);
+          firestoreSaved = timeoutRes === 'ok';
+          if (firestoreSaved) {
+            clearLocalEvalUpsertsBatch(newEvaluations.map((ev) => ev.id));
+          }
+        } catch (fsErr) {
+          console.warn('Firestore sync deferred during Excel import:', fsErr);
         }
-        if (!firestoreQuotaExceededGlobal && replacedEvaluations.length > 0) {
-          await Promise.all(
-            replacedEvaluations.map((oldEv) =>
-              deleteDoc(doc(db, 'evaluations', toSafeDocId(oldEv.id))).catch((delErr) =>
-                handleFirestoreError(delErr, 'delete', `evaluations/${oldEv.id}`)
-              )
-            )
-          );
-        }
-        if (!firestoreQuotaExceededGlobal && newEvaluations.length > 0) {
-          const evalBatchItems = newEvaluations.map((ev) => ({
-            path: 'evaluations',
-            id: ev.id,
-            data: ev,
-          }));
-          await batchSetDocs(evalBatchItems);
-        }
-        await saveTicketsToFirestore(allUpdatedTickets, now, syncRevision);
-        await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
-      } catch (fsErr) {
-        console.warn('Firestore sync deferred during Excel import:', fsErr);
       }
 
       const rebuttableCount = newEvaluations.filter(
@@ -3914,12 +5005,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       onProgress?.(100, `Berhasil mengimpor ${newEvaluations.length} data.`);
 
+      const skippedSuffix =
+        totalSkippedDup > 0
+          ? ` ${totalSkippedDup} baris dengan nomor tiket yang sudah ada dilewati agar tidak terduplikasi.`
+          : '';
+      const storageSuffix = firestoreSaved
+        ? 'Data tersimpan di server Firebase dan data sampling tanggal sebelumnya tetap aman.'
+        : 'Data tersimpan aman di server aplikasi & penyimpanan lokal (data sampling tanggal sebelumnya tetap dipertahankan).';
+
       return {
         success: true,
         message:
           rebuttableCount > 0
-            ? `Berhasil mengimpor ${newEvaluations.length} data dari Excel ke server Firebase. ${rebuttableCount} tiket diteruskan ke Inbox masing-masing Petugas untuk dilakukan sanggahan serta terbaca oleh Team Leader sesuai pembagian tim.`
-            : `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel ke server Firebase.`,
+            ? `Berhasil mengimpor ${newEvaluations.length} data baru dari Excel (${rebuttableCount} diteruskan ke Inbox Petugas & Team Leader).${skippedSuffix} ${storageSuffix}`
+            : `Berhasil mengimpor ${newEvaluations.length} data riwayat dan nilai akhir dari Excel.${skippedSuffix} ${storageSuffix}`,
         count: newEvaluations.length,
       };
     } catch (err: any) {
@@ -3930,7 +5029,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Petugas Action: Accept Score
   const submitPetugasAcceptance = (evaluationId: string) => {
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const nowStr = formatJakartaTime(new Date(), 'datetime');
     const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
     const existingItem = sourceList.find((item) => item.id === evaluationId);
     if (!existingItem) return;
@@ -3960,14 +5059,27 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
-    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
-    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
+    if (firestoreQuotaExceededGlobal) {
+      recordLocalEvalUpsert(updatedTarget);
+    }
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
+      (srvRes) => {
+        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+      }
+    );
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
+      if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
+        recordLocalEvalUpsert(updatedTarget);
+        callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
+      }
+    });
     safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
   // Petugas Action: Submit Rebuttal
   const submitPetugasSanggahan = (evaluationId: string, sanggahan: SanggahanData) => {
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const nowStr = formatJakartaTime(new Date(), 'datetime');
     const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
     const existingItem = sourceList.find((item) => item.id === evaluationId);
     if (!existingItem) return;
@@ -3998,14 +5110,27 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
-    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
-    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
+    if (firestoreQuotaExceededGlobal) {
+      recordLocalEvalUpsert(updatedTarget);
+    }
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
+      (srvRes) => {
+        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+      }
+    );
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
+      if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
+        recordLocalEvalUpsert(updatedTarget);
+        callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
+      }
+    });
     safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
   // QA Action: Final Decision
   const submitQaKeputusanAkhir = (evaluationId: string, keputusan: KeputusanAkhirData) => {
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const nowStr = formatJakartaTime(new Date(), 'datetime');
     const sourceList = latestEvaluationsRef.current.length > 0 ? latestEvaluationsRef.current : evaluations;
     const existingItem = sourceList.find((item) => item.id === evaluationId);
     if (!existingItem) return;
@@ -4038,8 +5163,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
-    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget });
-    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
+    if (firestoreQuotaExceededGlobal) {
+      recordLocalEvalUpsert(updatedTarget);
+    }
+    callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
+      (srvRes) => {
+        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+      }
+    );
+    safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
+      if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
+        recordLocalEvalUpsert(updatedTarget);
+        callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
+      }
+    });
     safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
   };
 
@@ -4072,7 +5210,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const persentase = Math.max(0, Math.min(100, Math.round((1 - selisihNilai / Math.max(nilaiKalibrasi, 1)) * 1000) / 10));
 
     const calId = `CAL-${Date.now().toString().slice(-6)}`;
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 10);
+    const nowDateStr = formatJakartaTime(new Date(), 'date');
+    const nowDateTimeStr = formatJakartaTime(new Date(), 'datetime');
 
     const newCalibration: CalibrationRecord = {
       id: calId,
@@ -4086,7 +5225,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       calibratorId: currentUser?.id || '',
       calibratorName: currentUser?.name || '',
       calibratorRole: (currentUser?.role as 'admin' | 'pusat') || 'admin',
-      tanggalKalibrasi: nowStr,
+      tanggalKalibrasi: nowDateStr,
       scoresKalibrasi: scores,
       nilaiKalibrasi,
       persentaseKesesuaian: persentase,
@@ -4102,14 +5241,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         id: currentUser?.id || '',
         name: currentUser?.name || '',
         role: (currentUser?.role as 'admin' | 'pusat') || 'admin',
-        tanggal: nowStr,
+        tanggal: nowDateStr,
         nilaiKalibrasi,
         kesesuaian: persentase,
       },
       history: [
         ...samplingEvaluation.history,
         {
-          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          timestamp: nowDateTimeStr,
           actor: currentUser?.name || '',
           role: currentUser?.role === 'admin' ? ('Administrator' as const) : ('Pimpinan Pusat' as const),
           action: 'Melakukan uji sampling kalibrasi mutu',
@@ -4127,18 +5266,42 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestCalibrationsRef.current = nextCals;
     setEvaluations(nextEvals);
     setCalibrations(nextCals);
+    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
+    safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(nextCals));
 
+    const calSyncRev = Date.now();
+    lastFirebaseRevisionRef.current = calSyncRev;
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
       totalSyncedRows: latestTicketsRef.current.length,
       totalEvaluations: nextEvals.length,
       totalCalibrations: nextCals.length,
+      syncRevision: calSyncRev,
     };
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
+    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
 
-    callServerApi('/calibration', 'POST', { calibration: newCalibration });
-    safeSetDoc(doc(db, 'calibrations', toSafeDocId(newCalibration.id)), newCalibration);
+    if (firestoreQuotaExceededGlobal) {
+      recordLocalCalUpsert(newCalibration);
+      recordLocalEvalUpsert(updatedEval);
+    }
+    callServerApi('/calibration', 'POST', { calibration: newCalibration }).then((srvRes) => {
+      if (!srvRes) {
+        recordLocalCalUpsert(newCalibration);
+        recordLocalEvalUpsert(updatedEval);
+      }
+    });
+    safeSetDoc(doc(db, 'calibrations', toSafeDocId(newCalibration.id)), newCalibration).then((res) => {
+      if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
+        recordLocalCalUpsert(newCalibration);
+        recordLocalEvalUpsert(updatedEval);
+        callServerApi('/merge-local', 'POST', {
+          calibrations: [newCalibration],
+          evaluations: [updatedEval],
+        });
+      }
+    });
     safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedEval.id)), updatedEval);
     safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
 
@@ -4308,6 +5471,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.removeItem(STORAGE_KEYS.CALIBRATIONS);
     safeStorage.removeItem(STORAGE_KEYS.USERS_LIST);
     safeStorage.removeItem(STORAGE_KEYS.SHEET);
+    safeStorage.removeItem(LOCAL_EVAL_UPSERTS_KEY);
+    safeStorage.removeItem(LOCAL_EVAL_DELETES_KEY);
+    safeStorage.removeItem(LOCAL_CAL_UPSERTS_KEY);
     safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
     lastFirebaseRevisionRef.current = syncRevision;
     hasFirebaseTicketsHydratedRef.current = true;
@@ -4353,6 +5519,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         importCSVText,
         importEvaluationsFromExcel,
         clearSyncedData,
+        deduplicateExistingTickets,
         syncFirebaseCloudData,
         syncFromRemoteConfig,
         isFirebaseSyncing,
@@ -4366,6 +5533,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         submitPetugasSanggahan,
         submitQaKeputusanAkhir,
         deleteEvaluationsByPeriod,
+        resetSamplingEvaluation,
         calibrations,
         createCalibration,
         uncalibratedEvaluations,
@@ -4374,6 +5542,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         filteredCalibrations,
         filters,
         setFilters,
+        samplingFilters,
+        setSamplingFilters,
+        resetSamplingFilters,
         filteredTickets,
         filteredEvaluations,
         pendingPetugasCount,
