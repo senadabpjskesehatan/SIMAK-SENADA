@@ -53,7 +53,7 @@ export const GoogleSheetSyncView: React.FC = () => {
   useEffect(() => {
     if (sheetConfig.url && sheetConfig.url.startsWith('https://')) {
       setInputUrl(sheetConfig.url);
-    } else if (sheetConfig.status === 'cleared' && !sheetConfig.url) {
+    } else if (!sheetConfig.url) {
       setInputUrl('');
     }
   }, [sheetConfig.url, sheetConfig.status]);
@@ -497,8 +497,8 @@ export const GoogleSheetSyncView: React.FC = () => {
                   {sheetConfig.totalSyncedRows} Tiket Aktif
                 </span>
               </div>
-              <div className="text-sm font-semibold text-white mt-1 font-mono truncate max-w-lg" title={sheetConfig.url}>
-                {sheetConfig.url}
+              <div className="text-sm font-semibold text-white mt-1 font-mono truncate max-w-lg" title={sheetConfig.url || undefined}>
+                {sheetConfig.url || 'Tanpa tautan sumber'}
               </div>
               <p className="text-[11px] text-slate-300 mt-0.5">
                 Terakhir disinkronkan pada {sheetConfig.lastSyncedAt}. Data tetap tersimpan aman meskipun web ditutup atau akun keluar (logout).

@@ -176,7 +176,7 @@ export interface FilterState {
 }
 
 export interface GoogleSheetConfig {
-  url: string;
+  url: string | null;
   lastSyncedAt?: string;
   autoSync: boolean;
   totalSyncedRows: number;

@@ -1353,9 +1353,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const incomingRev = Number(data.syncRevision || 0);
         const currentRev = Math.max(
           lastFirebaseRevisionRef.current,
+          lastServerRevisionRef.current,
           Number(latestSheetConfigRef.current?.syncRevision || 0)
         );
-        if (incomingRev > 0 && incomingRev < currentRev) {
+        if (currentRev > 0 && incomingRev < currentRev) {
           return;
         }
         if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
@@ -1528,7 +1529,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     }
     return {
-      url: '',
+      url: null,
       autoSync: false,
       totalSyncedRows: 0,
       totalEvaluations: 0,
@@ -1557,9 +1558,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const incomingRev = Number(cfg.syncRevision || 0);
         const currentRev = Math.max(
           lastFirebaseRevisionRef.current,
+          lastServerRevisionRef.current,
           Number(latestSheetConfigRef.current?.syncRevision || 0)
         );
-        if (incomingRev > 0 && incomingRev < currentRev) {
+        if (currentRev > 0 && incomingRev < currentRev) {
           return;
         }
         if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
@@ -3025,7 +3027,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     mode: 'use_data' | 'append_data' = 'use_data',
     onProgress?: (percent: number, stepText: string) => void
   ): Promise<{ success: boolean; message: string; count?: number; error?: string }> => {
-    const targetUrl = customUrl || sheetConfig.url;
+    const targetUrl = customUrl || sheetConfig.url || '';
     if (!targetUrl || !targetUrl.trim()) {
       return { success: false, message: 'URL Google Sheet tidak boleh kosong' };
     }
@@ -3363,7 +3365,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       let nextConfig: GoogleSheetConfig;
       if (nextTickets.length === 0) {
         nextConfig = {
-          url: '',
+          url: null,
           autoSync: false,
           totalSyncedRows: 0,
           totalEvaluations: latestEvaluationsRef.current.length,
@@ -5646,7 +5648,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const clearAllData = () => {
     const syncRevision = Date.now();
     const clearedConfig: GoogleSheetConfig = {
-      url: '',
+      url: null,
       autoSync: false,
       totalSyncedRows: 0,
       totalEvaluations: 0,

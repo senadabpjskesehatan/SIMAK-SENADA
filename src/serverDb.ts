@@ -82,7 +82,7 @@ export function loadServerDb(): ServerDatabase {
           deletedSet
         );
         const baseCfg = parsed.sheetConfig || {
-          url: '',
+          url: null,
           autoSync: false,
           totalSyncedRows: 0,
           status: 'idle',
@@ -97,6 +97,7 @@ export function loadServerDb(): ServerDatabase {
           calibrations: Array.isArray(parsed.calibrations) ? parsed.calibrations : [],
           sheetConfig: {
             ...baseCfg,
+            url: baseCfg.url ?? null,
             totalSyncedRows: ticketDedupe.tickets.length,
             totalEvaluations: evalDedupe.evaluations.length,
           },
@@ -127,7 +128,7 @@ export function loadServerDb(): ServerDatabase {
     evaluations: [],
     calibrations: [],
     sheetConfig: {
-      url: '',
+      url: null,
       autoSync: false,
       totalSyncedRows: 0,
       status: 'idle',
@@ -301,7 +302,7 @@ export function syncTicketsInDb(
   db.tickets = finalTickets;
   db.sheetConfig = {
     ...db.sheetConfig,
-    url: sheetUrl || db.sheetConfig.url,
+    url: sheetUrl || db.sheetConfig.url || null,
     totalSyncedRows: finalTickets.length,
     lastSyncedAt: formatJakartaTime(new Date()),
     status: 'success',
@@ -342,7 +343,7 @@ export function clearSyncedTicketsInDb(
 
     if (remaining.length === 0) {
       db.sheetConfig = {
-        url: '',
+        url: null,
         autoSync: false,
         totalSyncedRows: 0,
         status: 'cleared',
@@ -377,7 +378,7 @@ export function clearSyncedTicketsInDb(
 
   db.tickets = [];
   db.sheetConfig = {
-    url: '',
+    url: null,
     autoSync: false,
     totalSyncedRows: 0,
     status: 'cleared',
@@ -818,7 +819,7 @@ export function clearAllDataInDb(): ServerDatabase {
   db.evaluations = [];
   db.calibrations = [];
   db.sheetConfig = {
-    url: '',
+    url: null,
     autoSync: false,
     totalSyncedRows: 0,
     status: 'idle',
