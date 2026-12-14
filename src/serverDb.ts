@@ -8,6 +8,7 @@ import {
   SamplingEvaluation,
   CalibrationRecord,
   GoogleSheetConfig,
+  DriveServerMetadata,
 } from './types';
 import { INITIAL_USERS, INITIAL_INDICATORS } from './data/mockData';
 import {
@@ -26,6 +27,7 @@ export interface ServerDatabase {
   sheetConfig: GoogleSheetConfig;
   deletedEvaluationIds?: string[];
   firestoreWriteQuotaDate?: string;
+  driveServer?: DriveServerMetadata | null;
 }
 
 const DB_DIR = (() => {
@@ -112,6 +114,9 @@ export function loadServerDb(): ServerDatabase {
             : [],
           ...(typeof parsed.firestoreWriteQuotaDate === 'string' && parsed.firestoreWriteQuotaDate
             ? { firestoreWriteQuotaDate: parsed.firestoreWriteQuotaDate }
+            : {}),
+          ...(parsed.driveServer && typeof parsed.driveServer === 'object'
+            ? { driveServer: parsed.driveServer }
             : {}),
         };
         if (
@@ -881,6 +886,26 @@ export function setFirestoreWriteQuotaDateInDb(dateStr: string | null): ServerDa
       return db;
     }
     delete db.firestoreWriteQuotaDate;
+  }
+  saveServerDb(db);
+  return db;
+}
+
+export function setDriveServerMetadataInDb(
+  metadata: DriveServerMetadata | null
+): ServerDatabase {
+  const db = loadServerDb();
+  if (metadata && metadata.folderId) {
+    const nextVersion = (db.version || 0) + 1;
+    db.driveServer = {
+      ...metadata,
+      syncedServerVersion:
+        typeof metadata.syncedServerVersion === 'number'
+          ? metadata.syncedServerVersion
+          : nextVersion,
+    };
+  } else {
+    delete db.driveServer;
   }
   saveServerDb(db);
   return db;

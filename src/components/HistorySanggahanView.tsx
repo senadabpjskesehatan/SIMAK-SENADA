@@ -10,6 +10,7 @@ import {
 } from '../utils/dateUtils';
 import { getResetSamplingEligibility } from '../utils/resetUtils';
 import { ResetSamplingModal } from './ResetSamplingModal';
+import { MASTER_DRIVE_EMAIL } from '../firebaseConfig';
 import * as XLSX from 'xlsx';
 import {
   History,
@@ -29,10 +30,28 @@ import {
   Scale,
   FileSpreadsheet,
   RefreshCw,
+  HardDrive,
+  CloudUpload,
 } from 'lucide-react';
 
 export const HistorySanggahanView: React.FC = () => {
-  const { evaluations, calibrations, indicators, currentUser, users, importEvaluationsFromExcel, resetSamplingEvaluation } = useApp();
+  const {
+    evaluations,
+    calibrations,
+    indicators,
+    currentUser,
+    users,
+    importEvaluationsFromExcel,
+    resetSamplingEvaluation,
+    isDriveTokenReady,
+    isDriveBusy,
+    driveDiscovery,
+    driveServerMeta,
+    drivePendingSync,
+    driveUserEmail,
+    requestCreateDriveServer,
+    requestSaveToGoogleDrive,
+  } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAgent, setSelectedAgent] = useState('all');
@@ -479,6 +498,67 @@ export const HistorySanggahanView: React.FC = () => {
           <div className={`mt-3 p-3 rounded-xl text-xs font-medium flex items-center justify-between ${uploadMsg.success ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-rose-50 text-rose-800 border border-rose-200'}`}>
             <span>{uploadMsg.text}</span>
             <button onClick={() => setUploadMsg(null)} className="text-xs font-bold opacity-75 hover:opacity-100">Tutup</button>
+          </div>
+        )}
+
+        {(currentUser?.role === 'qa' || currentUser?.role === 'admin') && (
+          <div className="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 text-slate-700">
+              <HardDrive className="w-4 h-4 text-teal-700 shrink-0" />
+              <div>
+                <span className="font-bold text-slate-900">Server Terpusat &amp; Google Drive ({MASTER_DRIVE_EMAIL}): </span>
+                {isDriveTokenReady ? (
+                  driveDiscovery?.folder ? (
+                    <span className="text-emerald-700 font-semibold">
+                      Terhubung ({driveUserEmail}) · Folder {driveDiscovery.folder.name}
+                      {drivePendingSync ? ' (ada perubahan siap disinkronkan ke Drive)' : ''}
+                    </span>
+                  ) : (
+                    <span className="text-amber-700 font-semibold">
+                      Terhubung ({driveUserEmail}) · Folder server belum dibuat
+                    </span>
+                  )
+                ) : driveServerMeta?.folderId ? (
+                  <span className="text-emerald-700 font-semibold">
+                    Aktif (Sinkron terakhir: {driveServerMeta.lastSyncedAt || '-'}) — Seluruh data otomatis tersinkron lintas perangkat &amp; IP tanpa perlu login Gmail.
+                  </span>
+                ) : (
+                  <span className="text-slate-600">
+                    Seluruh hasil upload &amp; sampling otomatis tersimpan di server aplikasi dan langsung terbaca di semua perangkat, IP, dan jaringan publik tanpa perlu login Gmail.
+                  </span>
+                )}
+              </div>
+            </div>
+            {isDriveTokenReady && (
+              <div className="flex items-center gap-2 shrink-0">
+                {!driveDiscovery?.folder ? (
+                  <button
+                    type="button"
+                    onClick={requestCreateDriveServer}
+                    disabled={isDriveBusy}
+                    className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold cursor-pointer transition"
+                  >
+                    Buat Folder &amp; File Server
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      requestSaveToGoogleDrive([
+                        'senada_evaluations.json',
+                        'senada_tickets.json',
+                        'senada_server_config.json',
+                      ])
+                    }
+                    disabled={isDriveBusy}
+                    className="px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    Simpan ke Google Drive
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

@@ -23,11 +23,14 @@ import {
   Upload,
   Trash2,
   AlertTriangle,
+  HardDrive,
+  CloudUpload,
 } from 'lucide-react';
 import { generateSampleGoogleSheetCSV, cleanCategory } from '../utils/csvParser';
 import { formatJakartaTime } from '../utils/dateUtils';
 import { getResetSamplingEligibility } from '../utils/resetUtils';
 import { ResetSamplingModal } from './ResetSamplingModal';
+import { MASTER_DRIVE_EMAIL } from '../firebaseConfig';
 import { SamplingEvaluation, Ticket } from '../types';
 
 export const GoogleSheetSyncView: React.FC = () => {
@@ -43,6 +46,14 @@ export const GoogleSheetSyncView: React.FC = () => {
     calibrations,
     resetSamplingEvaluation,
     setActiveTab,
+    isDriveTokenReady,
+    isDriveBusy,
+    driveDiscovery,
+    driveServerMeta,
+    drivePendingSync,
+    driveUserEmail,
+    requestCreateDriveServer,
+    requestSaveToGoogleDrive,
   } = useApp();
 
   // Input state for Google Sheet URL
@@ -477,6 +488,71 @@ export const GoogleSheetSyncView: React.FC = () => {
               {sheetConfig.lastSyncedAt ? `Sinkron: ${formatJakartaTime(new Date(sheetConfig.lastSyncedAt))}` : 'Belum disinkronkan'}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Centralized Server & Google Drive Status Strip */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="p-2 rounded-xl bg-teal-50 text-teal-700 shrink-0">
+            <HardDrive className="w-5 h-5" />
+          </span>
+          <div className="text-xs">
+            <div className="font-bold text-slate-900">
+              Penyimpanan Server Terpusat (Akun Pusat Drive: {MASTER_DRIVE_EMAIL})
+              {drivePendingSync && isDriveTokenReady && (
+                <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px]">
+                  Perubahan Siap Disimpan ke Drive
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {isDriveTokenReady
+                ? driveDiscovery?.folder
+                  ? `Terhubung ke ${driveUserEmail} · Folder: ${driveDiscovery.folder.name} (${Object.keys(driveDiscovery.files).length}/4 file server)`
+                  : `Terhubung ke ${driveUserEmail} · Folder server belum dibuat di Google Drive`
+                : driveServerMeta?.folderId
+                  ? `Server Drive Pusat Aktif (${driveServerMeta.folderName} · Sinkron terakhir: ${driveServerMeta.lastSyncedAt || '-'}). Data otomatis terbaca di semua perangkat, IP, & jaringan publik tanpa perlu login Gmail.`
+                  : `User lain tidak perlu login Gmail — data otomatis tersimpan di server terpusat dan langsung dapat diakses oleh perangkat, IP, dan jaringan publik lain.`}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isDriveTokenReady && (
+            !driveDiscovery?.folder ? (
+              <button
+                type="button"
+                onClick={requestCreateDriveServer}
+                disabled={isDriveBusy}
+                className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold cursor-pointer transition"
+              >
+                Buat Folder &amp; File Server
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  requestSaveToGoogleDrive([
+                    'senada_tickets.json',
+                    'senada_evaluations.json',
+                    'senada_server_config.json',
+                  ])
+                }
+                disabled={isDriveBusy}
+                className="px-3.5 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition"
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                Simpan ke Google Drive
+              </button>
+            )
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('google-drive')}
+            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer transition"
+          >
+            Info Server Drive
+          </button>
         </div>
       </div>
 

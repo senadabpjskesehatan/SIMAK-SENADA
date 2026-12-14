@@ -189,3 +189,28 @@ export interface GoogleSheetConfig {
   syncRevision?: number;
   syncedBy?: string;
 }
+
+export type DriveServerFileName =
+  | 'senada_server_config.json'
+  | 'senada_tickets.json'
+  | 'senada_evaluations.json'
+  | 'senada_calibrations.json';
+
+export interface DriveServerFileSummary {
+  name: DriveServerFileName;
+  fileId: string;
+  sizeBytes?: number;
+  modifiedTime?: string;
+  webViewLink?: string;
+  recordCount?: number;
+}
+
+export interface DriveServerMetadata {
+  folderId: string;
+  folderName: string;
+  folderUrl?: string;
+  accountEmail?: string;
+  lastSyncedAt?: string;
+  syncedServerVersion?: number;
+  files: DriveServerFileSummary[];
+}

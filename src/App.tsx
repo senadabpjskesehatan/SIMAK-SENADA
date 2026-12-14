@@ -17,6 +17,8 @@ import { GoogleSheetSyncView } from './components/GoogleSheetSyncView';
 import { CalibrationView } from './components/CalibrationView';
 import { UserManagementView } from './components/UserManagementView';
 import { LoginView } from './components/LoginView';
+import { GoogleDriveServerView } from './components/GoogleDriveServerView';
+import { GoogleDriveConfirmModal } from './components/GoogleDriveConfirmModal';
 import { UserRole } from './types';
 
 function MainContent() {
@@ -27,11 +29,11 @@ function MainContent() {
   React.useEffect(() => {
     if (!currentUser) return;
     const roleAllowedTabs: Record<UserRole, string[]> = {
-      admin: ['dashboard', 'kalibrasi', 'users-management'],
+      admin: ['dashboard', 'kalibrasi', 'google-drive', 'users-management'],
       pusat: ['dashboard', 'kalibrasi', 'indicators', 'history'],
       team_leader: ['dashboard', 'inbox-petugas', 'history'],
       petugas: ['dashboard', 'inbox-petugas', 'history'],
-      qa: ['dashboard', 'sampling', 'inbox-sanggah-qa', 'history', 'kalibrasi', 'indicators', 'google-sheet'],
+      qa: ['dashboard', 'sampling', 'inbox-sanggah-qa', 'history', 'kalibrasi', 'indicators', 'google-sheet', 'google-drive'],
     };
 
     if (!roleAllowedTabs[currentUser.role]?.includes(activeTab)) {
@@ -59,6 +61,7 @@ function MainContent() {
         {activeTab === 'kalibrasi' && <CalibrationView />}
         {activeTab === 'indicators' && <IndicatorManagerView />}
         {activeTab === 'google-sheet' && <GoogleSheetSyncView />}
+        {activeTab === 'google-drive' && <GoogleDriveServerView />}
         {activeTab === 'users-management' && <UserManagementView />}
       </main>
 
@@ -71,7 +74,7 @@ function MainContent() {
             <span>Sistem Sampling Mutu Jawaban Petugas & Penanganan Pengaduan</span>
           </div>
           <div className="text-[11px] text-slate-400">
-            Hak Cipta © 2025 Biro Penjaminan Mutu & Kepesertaan. Terintegrasi AI Gemini 3.8 Flash & Google Sheets.
+            Hak Cipta © 2025 Biro Penjaminan Mutu & Kepesertaan. Terintegrasi AI & Server Google Drive.
           </div>
         </div>
       </footer>
@@ -81,6 +84,9 @@ function MainContent() {
         isOpen={isLoginModalOpen}
         onClose={() => setIsLoginModalOpen(false)}
       />
+
+      {/* Global Google Drive Confirmation Modal */}
+      <GoogleDriveConfirmModal />
     </div>
   );
 }

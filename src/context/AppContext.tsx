@@ -16,6 +16,8 @@ import {
   IndicatorNilaiOption,
   IndicatorNilaiKey,
   AuditLog,
+  DriveServerFileName,
+  DriveServerMetadata,
 } from '../types';
 import {
   INITIAL_USERS,
@@ -55,13 +57,33 @@ import {
   writeBatch,
   disableNetwork,
   enableNetwork,
+  query,
+  limit,
 } from 'firebase/firestore';
 import {
   db,
   testFirestoreConnection,
   OperationType,
   buildFirestoreErrorInfo,
+  MASTER_DRIVE_EMAIL,
+  isMasterDriveEmail,
+  initDriveAuth,
+  googleDriveSignIn,
+  getDriveAccessToken,
+  clearDriveAccessToken,
+  googleDriveSignOut,
 } from '../firebaseConfig';
+import {
+  DRIVE_SERVER_FILE_NAMES,
+  DRIVE_SERVER_FOLDER_NAME,
+  DriveAuthExpiredError,
+  DriveServerDiscoveryResult,
+  discoverDriveServer,
+  createDriveServerFolderAndFiles,
+  saveServerDbToDrive,
+  loadServerDbFromDrive,
+  trashDriveServerFolder,
+} from '../services/googleDriveServer';
 import {
   formatJakartaTime,
   isRebuttalDeadlinePassedJakarta,
@@ -842,6 +864,40 @@ interface AppContextType {
   firestoreQuotaExceeded: boolean;
   isFirebaseConnected: boolean;
   firebaseError: string | null;
+
+  // Google Drive Server Storage
+  driveUserEmail: string | null;
+  isDriveTokenReady: boolean;
+  isDriveBusy: boolean;
+  driveDiscovery: DriveServerDiscoveryResult | null;
+  driveServerMeta: DriveServerMetadata | null;
+  drivePendingSync: boolean;
+  driveStatusNotice: { success: boolean; message: string } | null;
+  clearDriveStatusNotice: () => void;
+  pendingDriveConfirm: PendingDriveConfirmAction | null;
+  signInGoogleDrive: () => Promise<void>;
+  signOutGoogleDrive: () => Promise<void>;
+  refreshDriveServerDiscovery: () => Promise<void>;
+  loadDataFromGoogleDrive: () => Promise<void>;
+  requestCreateDriveServer: () => void;
+  requestSaveToGoogleDrive: (targetFiles?: DriveServerFileName[], customDescription?: string) => void;
+  requestDeleteDriveServer: () => void;
+  cancelDriveConfirm: () => void;
+  confirmDriveAction: () => Promise<void>;
+  migrateSamplingFromFirebaseToDrive: () => Promise<{
+    success: boolean;
+    message: string;
+    evaluationsCount: number;
+    calibrationsCount: number;
+  }>;
+}
+
+export interface PendingDriveConfirmAction {
+  type: 'create_folder_files' | 'sync_update' | 'delete_folder';
+  title: string;
+  description: string;
+  confirmLabel: string;
+  targetFiles?: DriveServerFileName[];
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -1280,6 +1336,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Refs & remote hydration state for cross-device / cross-IP sync
   const [isHydratingRemoteSync, setIsHydratingRemoteSync] = useState(false);
+  const latestUsersRef = useRef<User[]>(users);
+  const latestIndicatorsRef = useRef<Indicator[]>(indicators);
   const latestTicketsRef = useRef<Ticket[]>(tickets);
   const latestEvaluationsRef = useRef<SamplingEvaluation[]>(evaluations);
   const latestCalibrationsRef = useRef<CalibrationRecord[]>(calibrations);
@@ -1293,6 +1351,40 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const hasFirebaseConfigHydratedRef = useRef<boolean>(false);
   const isFirebaseConnectedRef = useRef<boolean>(false);
   const lastLoadedBatchRef = useRef<string>('');
+
+  // Google Drive Server State (OAuth access token is cached strictly in memory inside firebaseConfig.ts)
+  const [driveUserEmail, setDriveUserEmail] = useState<string | null>(null);
+  const [isDriveTokenReady, setIsDriveTokenReady] = useState<boolean>(false);
+  const [isDriveBusy, setIsDriveBusy] = useState<boolean>(false);
+  const [driveDiscovery, setDriveDiscovery] = useState<DriveServerDiscoveryResult | null>(null);
+  const [driveServerMeta, setDriveServerMeta] = useState<DriveServerMetadata | null>(null);
+  const [drivePendingSync, setDrivePendingSync] = useState<boolean>(false);
+  const [driveStatusNotice, setDriveStatusNotice] = useState<{ success: boolean; message: string } | null>(null);
+  const [pendingDriveConfirm, setPendingDriveConfirm] = useState<PendingDriveConfirmAction | null>(null);
+
+  const driveDiscoveryRef = useRef<DriveServerDiscoveryResult | null>(driveDiscovery);
+  const driveUserEmailRef = useRef<string | null>(driveUserEmail);
+  const isDriveTokenReadyRef = useRef<boolean>(isDriveTokenReady);
+
+  useEffect(() => {
+    driveDiscoveryRef.current = driveDiscovery;
+  }, [driveDiscovery]);
+
+  useEffect(() => {
+    driveUserEmailRef.current = driveUserEmail;
+  }, [driveUserEmail]);
+
+  useEffect(() => {
+    isDriveTokenReadyRef.current = isDriveTokenReady;
+  }, [isDriveTokenReady]);
+
+  useEffect(() => {
+    latestUsersRef.current = users;
+  }, [users]);
+
+  useEffect(() => {
+    latestIndicatorsRef.current = indicators;
+  }, [indicators]);
 
   useEffect(() => {
     latestTicketsRef.current = tickets;
@@ -1499,11 +1591,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         : null;
     const incomingRev = Number(incomingCfg?.syncRevision || 0);
 
-    // Ignore out-of-order older snapshots once a newer server version has already been applied
+    // Ignore duplicate polls or out-of-order older snapshots once the same/newer server version is active
     if (
       lastServerVersionRef.current > 0 &&
       incomingVersion > 0 &&
-      incomingVersion < lastServerVersionRef.current &&
+      incomingVersion <= lastServerVersionRef.current &&
       incomingRev <= lastServerRevisionRef.current
     ) {
       return;
@@ -1591,7 +1683,588 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       latestSheetConfigRef.current = mergedCfg;
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(mergedCfg));
     }
+
+    const nextDriveMeta =
+      dbData.driveServer && typeof dbData.driveServer === 'object'
+        ? (dbData.driveServer as DriveServerMetadata)
+        : null;
+    setDriveServerMeta(nextDriveMeta);
+    if (nextDriveMeta?.folderId) {
+      const syncedVer = Number(nextDriveMeta.syncedServerVersion || 0);
+      setDrivePendingSync(incomingVersion > syncedVer);
+    } else {
+      setDrivePendingSync(false);
+    }
   }, []);
+
+  // Google Drive Auth Lifecycle & Helper Methods (Restricted exclusively to MASTER_DRIVE_EMAIL)
+  const clearDriveStatusNotice = useCallback(() => setDriveStatusNotice(null), []);
+
+  const handleDriveAuthFailure = useCallback((err: unknown) => {
+    if (err instanceof DriveAuthExpiredError) {
+      clearDriveAccessToken();
+      setIsDriveTokenReady(false);
+    }
+    setDriveStatusNotice({
+      success: false,
+      message: err instanceof Error ? err.message : 'Terjadi kendala saat mengakses Google Drive.',
+    });
+  }, []);
+
+  const callDriveServerApi = useCallback(
+    async (endpoint: string, accessToken: string, body: unknown = {}, timeoutMs = 45000) => {
+      const res = await fetch(`/api/drive${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(body),
+        signal:
+          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined,
+      });
+
+      const rawText = await res.text();
+      let json: any = null;
+      try {
+        json = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        json = null;
+      }
+
+      if (res.status === 401 || json?.code === 'DRIVE_TOKEN_EXPIRED' || json?.code === 'DRIVE_TOKEN_MISSING') {
+        throw new DriveAuthExpiredError(
+          json?.error || `Sesi Google Drive kedaluwarsa. Silakan masuk ulang dengan ${MASTER_DRIVE_EMAIL}.`
+        );
+      }
+      if (res.status === 403 || json?.code === 'FORBIDDEN_EMAIL') {
+        await googleDriveSignOut().catch(() => {});
+        setIsDriveTokenReady(false);
+        setDriveUserEmail(null);
+        setDriveDiscovery(null);
+        throw new Error(
+          json?.error ||
+            `Akses ditolak: Server Google Drive hanya diizinkan menggunakan akun pusat ${MASTER_DRIVE_EMAIL}.`
+        );
+      }
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || `Server Google Drive merespons HTTP ${res.status}.`);
+      }
+      return json;
+    },
+    []
+  );
+
+  const refreshDriveServerDiscovery = useCallback(async () => {
+    const token = await getDriveAccessToken();
+    if (!token) {
+      setIsDriveTokenReady(false);
+      return;
+    }
+    setIsDriveBusy(true);
+    try {
+      let result: DriveServerDiscoveryResult;
+      try {
+        const apiRes = await callDriveServerApi('/discover', token, {}, 25000);
+        result = apiRes.discovery as DriveServerDiscoveryResult;
+        if (apiRes.db) applyServerDb(apiRes.db);
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError || (err instanceof Error && err.message.includes('Akses ditolak'))) {
+          throw err;
+        }
+        result = await discoverDriveServer(token);
+      }
+      setDriveDiscovery(result);
+      driveDiscoveryRef.current = result;
+      if (result.folder) {
+        setDriveStatusNotice({
+          success: true,
+          message: `Folder server "${DRIVE_SERVER_FOLDER_NAME}" ditemukan di Google Drive ${MASTER_DRIVE_EMAIL} (${Object.keys(result.files).length}/4 file server aktif).`,
+        });
+      }
+    } catch (err) {
+      handleDriveAuthFailure(err);
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, [applyServerDb, callDriveServerApi, handleDriveAuthFailure]);
+
+  useEffect(() => {
+    const unsubscribe = initDriveAuth(
+      (fbUser) => {
+        if (!isMasterDriveEmail(fbUser.email)) {
+          googleDriveSignOut().catch(() => {});
+          setIsDriveTokenReady(false);
+          setDriveUserEmail(null);
+          setDriveDiscovery(null);
+          return;
+        }
+        setDriveUserEmail(fbUser.email || fbUser.displayName || null);
+        setIsDriveTokenReady(true);
+      },
+      (fbUser) => {
+        setIsDriveTokenReady(false);
+        setDriveUserEmail(fbUser && isMasterDriveEmail(fbUser.email) ? fbUser.email || null : null);
+        if (!fbUser || !isMasterDriveEmail(fbUser.email)) {
+          setDriveDiscovery(null);
+        }
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const signInGoogleDrive = useCallback(async () => {
+    setIsDriveBusy(true);
+    setDriveStatusNotice(null);
+    try {
+      const { user, accessToken } = await googleDriveSignIn();
+      const email = user.email || user.displayName || null;
+      if (!isMasterDriveEmail(email)) {
+        await googleDriveSignOut().catch(() => {});
+        throw new Error(
+          `Koneksi server Google Drive hanya diizinkan menggunakan akun pusat ${MASTER_DRIVE_EMAIL}. User lain tidak perlu sinkron Gmail.`
+        );
+      }
+      setDriveUserEmail(email);
+      driveUserEmailRef.current = email;
+      setIsDriveTokenReady(true);
+      isDriveTokenReadyRef.current = true;
+
+      let discovered: DriveServerDiscoveryResult;
+      try {
+        const apiRes = await callDriveServerApi('/discover', accessToken, {}, 25000);
+        discovered = apiRes.discovery as DriveServerDiscoveryResult;
+        if (apiRes.db) applyServerDb(apiRes.db);
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError || (err instanceof Error && err.message.includes('Akses ditolak'))) {
+          throw err;
+        }
+        discovered = await discoverDriveServer(accessToken);
+      }
+      setDriveDiscovery(discovered);
+      driveDiscoveryRef.current = discovered;
+
+      if (discovered.folder) {
+        const fileCount = Object.keys(discovered.files).length;
+        setDriveStatusNotice({
+          success: true,
+          message: `Berhasil terhubung ke akun pusat ${email}. Folder "${DRIVE_SERVER_FOLDER_NAME}" ditemukan (${fileCount}/4 file server). Seluruh user & perangkat lain otomatis tersinkron tanpa perlu login Gmail.`,
+        });
+      } else {
+        setDriveStatusNotice({
+          success: true,
+          message: `Berhasil terhubung ke akun pusat ${email}. Klik "Buat Folder & File Server" untuk membuat folder ${DRIVE_SERVER_FOLDER_NAME} di Google Drive.`,
+        });
+      }
+    } catch (err: any) {
+      setIsDriveTokenReady(false);
+      setDriveUserEmail(null);
+      setDriveDiscovery(null);
+      setDriveStatusNotice({
+        success: false,
+        message: err?.message || `Gagal masuk dengan akun Google pusat ${MASTER_DRIVE_EMAIL}.`,
+      });
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, [applyServerDb, callDriveServerApi]);
+
+  const signOutGoogleDrive = useCallback(async () => {
+    setIsDriveBusy(true);
+    try {
+      await googleDriveSignOut();
+      setIsDriveTokenReady(false);
+      setDriveUserEmail(null);
+      setDriveDiscovery(null);
+      setDriveStatusNotice({
+        success: true,
+        message: `Sesi koneksi Google Drive (${MASTER_DRIVE_EMAIL}) telah diputuskan. Data tetap tersedia bagi semua user melalui server aplikasi.`,
+      });
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, []);
+
+  const buildCurrentDriveSnapshot = useCallback(() => {
+    return {
+      version: Math.max(1, lastServerVersionRef.current || 1),
+      lastUpdated: formatJakartaTime(new Date()),
+      users: latestUsersRef.current,
+      indicators: latestIndicatorsRef.current,
+      tickets: latestTicketsRef.current,
+      evaluations: latestEvaluationsRef.current,
+      calibrations: latestCalibrationsRef.current,
+      sheetConfig: latestSheetConfigRef.current,
+      deletedEvaluationIds: [],
+    };
+  }, []);
+
+  const loadDataFromGoogleDrive = useCallback(async () => {
+    const token = await getDriveAccessToken();
+    if (!token || !isMasterDriveEmail(driveUserEmailRef.current)) {
+      setIsDriveTokenReady(false);
+      setDriveStatusNotice({
+        success: false,
+        message: `Silakan masuk menggunakan akun pusat ${MASTER_DRIVE_EMAIL} terlebih dahulu untuk memuat data dari Google Drive.`,
+      });
+      return;
+    }
+    setIsDriveBusy(true);
+    setDriveStatusNotice(null);
+    try {
+      const apiRes = await callDriveServerApi('/load', token, {}, 45000);
+      if (apiRes.discovery) {
+        setDriveDiscovery(apiRes.discovery);
+        driveDiscoveryRef.current = apiRes.discovery;
+      }
+      writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, {});
+      writeLocalJson(LOCAL_CAL_UPSERTS_KEY, {});
+      writeLocalJson(LOCAL_EVAL_DELETES_KEY, []);
+      if (apiRes.db) {
+        applyServerDb(apiRes.db);
+      }
+      if (apiRes.metadata) {
+        setDriveServerMeta(apiRes.metadata);
+      }
+      setDrivePendingSync(false);
+      const evalCount = apiRes.db?.evaluations?.length ?? latestEvaluationsRef.current.length;
+      const ticketCount = apiRes.db?.tickets?.length ?? latestTicketsRef.current.length;
+      const calCount = apiRes.db?.calibrations?.length ?? latestCalibrationsRef.current.length;
+      setDriveStatusNotice({
+        success: true,
+        message: `Berhasil memuat server data dari Google Drive (${evalCount} evaluasi, ${ticketCount} tiket, ${calCount} kalibrasi) dan langsung mendistribusikannya ke semua perangkat & user lintas jaringan tanpa perlu login Gmail.`,
+      });
+    } catch (err) {
+      handleDriveAuthFailure(err);
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, [applyServerDb, callDriveServerApi, handleDriveAuthFailure]);
+
+  const requestCreateDriveServer = useCallback(() => {
+    setPendingDriveConfirm({
+      type: 'create_folder_files',
+      title: 'Buat Folder & File Server Google Drive',
+      description: `Aplikasi akan membuat folder "${DRIVE_SERVER_FOLDER_NAME}" di Google Drive akun pusat (${MASTER_DRIVE_EMAIL}) beserta 4 file JSON server. Semua user & perangkat lain otomatis membaca data melalui server aplikasi tanpa perlu login Gmail.`,
+      confirmLabel: 'Ya, Buat Folder & File Server',
+      targetFiles: [...DRIVE_SERVER_FILE_NAMES],
+    });
+  }, []);
+
+  const requestSaveToGoogleDrive = useCallback(
+    (targetFiles: DriveServerFileName[] = [...DRIVE_SERVER_FILE_NAMES], customDescription?: string) => {
+      setPendingDriveConfirm({
+        type: 'sync_update',
+        title: 'Simpan & Perbarui Server Google Drive',
+        description:
+          customDescription ||
+          `Operasi ini akan menyinkronkan data terbaru server aplikasi (termasuk input dari seluruh perangkat & IP lain) ke folder "${DRIVE_SERVER_FOLDER_NAME}" di Google Drive ${MASTER_DRIVE_EMAIL}.`,
+        confirmLabel: 'Ya, Simpan ke Google Drive',
+        targetFiles,
+      });
+    },
+    []
+  );
+
+  const requestDeleteDriveServer = useCallback(() => {
+    setPendingDriveConfirm({
+      type: 'delete_folder',
+      title: 'Hapus Folder Server Google Drive',
+      description: `Konfirmasi penghapusan folder "${DRIVE_SERVER_FOLDER_NAME}" beserta seluruh 4 file server di Google Drive ${MASTER_DRIVE_EMAIL}.`,
+      confirmLabel: 'Ya, Hapus Folder Server',
+      targetFiles: [...DRIVE_SERVER_FILE_NAMES],
+    });
+  }, []);
+
+  const cancelDriveConfirm = useCallback(() => {
+    if (!isDriveBusy) {
+      setPendingDriveConfirm(null);
+    }
+  }, [isDriveBusy]);
+
+  const confirmDriveAction = useCallback(async () => {
+    const action = pendingDriveConfirm;
+    if (!action) return;
+
+    const token = await getDriveAccessToken();
+    if (!token || !isMasterDriveEmail(driveUserEmailRef.current)) {
+      setIsDriveTokenReady(false);
+      setPendingDriveConfirm(null);
+      setDriveStatusNotice({
+        success: false,
+        message: `Sesi Google Drive pusat belum aktif. Silakan masuk dengan akun ${MASTER_DRIVE_EMAIL} terlebih dahulu.`,
+      });
+      return;
+    }
+
+    setIsDriveBusy(true);
+    try {
+      if (action.type === 'create_folder_files' || action.type === 'sync_update') {
+        let srvResult: any = null;
+        try {
+          srvResult = await callDriveServerApi(
+            '/sync',
+            token,
+            {
+              mode: action.type === 'create_folder_files' ? 'create' : 'sync',
+              targetFiles: action.targetFiles || [...DRIVE_SERVER_FILE_NAMES],
+            },
+            45000
+          );
+        } catch (apiErr) {
+          if (
+            apiErr instanceof DriveAuthExpiredError ||
+            (apiErr instanceof Error && apiErr.message.includes('Akses ditolak'))
+          ) {
+            throw apiErr;
+          }
+          // Fallback to direct Drive upload if Express Drive endpoint unavailable
+          const snapshot = buildCurrentDriveSnapshot();
+          const email = driveUserEmailRef.current || MASTER_DRIVE_EMAIL;
+          const discovery = driveDiscoveryRef.current?.folder
+            ? driveDiscoveryRef.current
+            : await discoverDriveServer(token);
+          const directRes =
+            action.type === 'create_folder_files' || !discovery.folder
+              ? await createDriveServerFolderAndFiles(token, snapshot, email, discovery.folder, discovery.files)
+              : await saveServerDbToDrive(
+                  token,
+                  discovery,
+                  snapshot,
+                  action.targetFiles || [...DRIVE_SERVER_FILE_NAMES],
+                  email
+                );
+          await callServerApi('/drive-metadata', 'POST', { driveServer: directRes.metadata });
+          srvResult = {
+            discovery: directRes.discovery,
+            metadata: directRes.metadata,
+            db: null,
+          };
+        }
+
+        if (srvResult?.discovery) {
+          setDriveDiscovery(srvResult.discovery);
+          driveDiscoveryRef.current = srvResult.discovery;
+        }
+        if (srvResult?.db) {
+          applyServerDb(srvResult.db);
+        } else if (srvResult?.metadata) {
+          setDriveServerMeta(srvResult.metadata);
+        }
+        setDrivePendingSync(false);
+
+        const evalCount = srvResult?.db?.evaluations?.length ?? latestEvaluationsRef.current.length;
+        const ticketCount = srvResult?.db?.tickets?.length ?? latestTicketsRef.current.length;
+        const calCount = srvResult?.db?.calibrations?.length ?? latestCalibrationsRef.current.length;
+        setDriveStatusNotice({
+          success: true,
+          message:
+            action.type === 'create_folder_files'
+              ? `Folder "${DRIVE_SERVER_FOLDER_NAME}" & 4 file server berhasil dibuat di Google Drive ${MASTER_DRIVE_EMAIL} (${evalCount} evaluasi, ${ticketCount} tiket, ${calCount} kalibrasi). User & perangkat lain langsung mengakses data melalui server terpusat.`
+              : `Data server terbaru berhasil disinkronkan ke Google Drive ${MASTER_DRIVE_EMAIL} (${evalCount} evaluasi, ${ticketCount} tiket, ${calCount} kalibrasi).`,
+        });
+      } else if (action.type === 'delete_folder') {
+        try {
+          const delRes = await callDriveServerApi('/delete', token, {}, 30000);
+          if (delRes?.db) applyServerDb(delRes.db);
+        } catch (apiErr) {
+          if (
+            apiErr instanceof DriveAuthExpiredError ||
+            (apiErr instanceof Error && apiErr.message.includes('Akses ditolak'))
+          ) {
+            throw apiErr;
+          }
+          const currentDiscovery = driveDiscoveryRef.current?.folder
+            ? driveDiscoveryRef.current
+            : await discoverDriveServer(token);
+          if (currentDiscovery.folder?.id) {
+            await trashDriveServerFolder(token, currentDiscovery.folder.id);
+          }
+          await callServerApi('/drive-metadata', 'POST', { driveServer: null });
+        }
+        setDriveDiscovery({ folder: null, files: {}, allFiles: [] });
+        driveDiscoveryRef.current = { folder: null, files: {}, allFiles: [] };
+        setDriveServerMeta(null);
+        setDrivePendingSync(false);
+        setDriveStatusNotice({
+          success: true,
+          message: `Folder "${DRIVE_SERVER_FOLDER_NAME}" dan 4 file server berhasil dipindahkan ke Sampah Google Drive.`,
+        });
+      }
+      setPendingDriveConfirm(null);
+    } catch (err) {
+      setPendingDriveConfirm(null);
+      handleDriveAuthFailure(err);
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, [
+    pendingDriveConfirm,
+    buildCurrentDriveSnapshot,
+    callDriveServerApi,
+    callServerApi,
+    applyServerDb,
+    handleDriveAuthFailure,
+  ]);
+
+  const markDriveChanged = useCallback(
+    (targetFiles: DriveServerFileName[], promptMessage?: string) => {
+      setDrivePendingSync(true);
+      if (
+        promptMessage &&
+        isDriveTokenReadyRef.current &&
+        isMasterDriveEmail(driveUserEmailRef.current) &&
+        driveDiscoveryRef.current?.folder
+      ) {
+        requestSaveToGoogleDrive(targetFiles, promptMessage);
+      }
+    },
+    [requestSaveToGoogleDrive]
+  );
+
+  const migrateSamplingFromFirebaseToDrive = useCallback(async () => {
+    setIsDriveBusy(true);
+    setDriveStatusNotice(null);
+    try {
+      await enableNetwork(db);
+
+      const [evalSnap, calSnap, indSnap] = await Promise.all([
+        getDocs(query(collection(db, 'evaluations'), limit(2500))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'evaluations');
+          throw err;
+        }),
+        getDocs(query(collection(db, 'calibrations'), limit(1000))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'calibrations');
+          throw err;
+        }),
+        getDocs(query(collection(db, 'indicators'), limit(100))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'indicators');
+          throw err;
+        }),
+      ]);
+
+      const fsEvals = evalSnap.docs.map((d) =>
+        normalizeSyncedEvaluationForRead({ ...(d.data() as SamplingEvaluation), id: d.data()?.id || d.id })
+      );
+      const fsCals = calSnap.docs.map((d) =>
+        normalizeSyncedCalibrationForRead({ ...(d.data() as CalibrationRecord), id: d.data()?.id || d.id })
+      );
+      const fsIndicators = indSnap.docs.map((d) => ({ ...(d.data() as Indicator), id: d.data()?.id || d.id }));
+
+      const mergedEvals = sortEvaluationsBySamplingDateDesc(
+        deduplicateEvaluationsByTicketNumber([...latestEvaluationsRef.current, ...fsEvals]).evaluations
+      );
+
+      const calById = new Map<string, CalibrationRecord>();
+      for (const c of [...latestCalibrationsRef.current, ...fsCals]) {
+        if (c?.id) calById.set(c.id, c);
+      }
+      const mergedCals = Array.from(calById.values()).sort((a, b) =>
+        String(b.tanggalKalibrasi || '').localeCompare(String(a.tanggalKalibrasi || ''))
+      );
+
+      // Ensure every migrated sampling evaluation has a matching sampled ticket without restoring raw unsampled sheet rows
+      const evalTickets: Ticket[] = mergedEvals
+        .filter((ev) => ev?.ticket && typeof ev.ticket === 'object')
+        .map((ev) => ({
+          ...ev.ticket,
+          nomorTiket: String(ev.nomorTiket || ev.ticket.nomorTiket || '').trim(),
+          sampled: true,
+          samplingId: ev.id,
+        }));
+      const mergedTickets = deduplicateTicketsPrioritizingSampled(
+        [...latestTicketsRef.current, ...evalTickets],
+        mergedEvals
+      ).tickets;
+
+      const mergedIndicators =
+        fsIndicators.length > 0 && latestIndicatorsRef.current.length === 0
+          ? fsIndicators
+          : latestIndicatorsRef.current;
+
+      const syncRev = Date.now();
+      const nextCfg: GoogleSheetConfig = {
+        ...latestSheetConfigRef.current,
+        totalSyncedRows: mergedTickets.length,
+        totalEvaluations: mergedEvals.length,
+        totalCalibrations: mergedCals.length,
+        syncRevision: syncRev,
+      };
+
+      const syncRes = await callServerApi(
+        '/sync-state',
+        'POST',
+        {
+          replaceFromDrive: true,
+          state: {
+            users: latestUsersRef.current,
+            indicators: mergedIndicators,
+            tickets: mergedTickets,
+            evaluations: mergedEvals,
+            calibrations: mergedCals,
+            sheetConfig: nextCfg,
+          },
+        },
+        30000
+      );
+
+      if (syncRes?.db) {
+        applyServerDb(syncRes.db);
+      } else {
+        applyServerDb({
+          version: (lastServerVersionRef.current || 1) + 1,
+          users: latestUsersRef.current,
+          indicators: mergedIndicators,
+          tickets: mergedTickets,
+          evaluations: mergedEvals,
+          calibrations: mergedCals,
+          sheetConfig: nextCfg,
+        });
+      }
+
+      setDrivePendingSync(true);
+
+      const isMasterConnected = isDriveTokenReadyRef.current && isMasterDriveEmail(driveUserEmailRef.current);
+      if (isMasterConnected) {
+        if (driveDiscoveryRef.current?.folder) {
+          requestSaveToGoogleDrive(
+            [...DRIVE_SERVER_FILE_NAMES],
+            `Berhasil menarik ${fsEvals.length} data sampling & ${fsCals.length} kalibrasi dari Firebase Firestore (total aktif: ${mergedEvals.length} evaluasi, ${mergedCals.length} kalibrasi, ${mergedTickets.length} tiket). Simpan semua data hasil sampling tersebut ke folder server Google Drive (${DRIVE_SERVER_FOLDER_NAME}) sekarang?`
+          );
+        } else {
+          requestCreateDriveServer();
+        }
+      }
+
+      const msg = isMasterConnected
+        ? `Berhasil mengambil ${fsEvals.length} hasil sampling & ${fsCals.length} kalibrasi dari Firebase Firestore. Konfirmasi dialog untuk menyimpannya ke folder Google Drive "${DRIVE_SERVER_FOLDER_NAME}".`
+        : `Berhasil mengambil ${fsEvals.length} hasil sampling & ${fsCals.length} kalibrasi dari Firebase Firestore ke server aplikasi. Hubungkan akun pusat ${MASTER_DRIVE_EMAIL} untuk menyimpannya ke Google Drive.`;
+
+      setDriveStatusNotice({ success: true, message: msg });
+      return {
+        success: true,
+        message: msg,
+        evaluationsCount: mergedEvals.length,
+        calibrationsCount: mergedCals.length,
+      };
+    } catch (err: any) {
+      const msg = isQuotaError(err)
+        ? `Kuota baca Firebase harian sedang penuh, namun ${latestEvaluationsRef.current.length} data sampling dan ${latestCalibrationsRef.current.length} kalibrasi sudah aman tersedia di server aplikasi untuk disimpan ke Google Drive (${MASTER_DRIVE_EMAIL}).`
+        : err?.message || 'Gagal mengambil data dari Firebase Firestore.';
+      setDriveStatusNotice({ success: false, message: msg });
+      return {
+        success: false,
+        message: msg,
+        evaluationsCount: latestEvaluationsRef.current.length,
+        calibrationsCount: latestCalibrationsRef.current.length,
+      };
+    } finally {
+      disableNetwork(db).catch(() => {});
+      setIsDriveBusy(false);
+    }
+  }, [applyServerDb, callServerApi, requestCreateDriveServer, requestSaveToGoogleDrive]);
 
   const fetchRemoteSheetData = useCallback(
     async (
@@ -2444,6 +3117,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         applyServerDb(srvRes.db);
       }
 
+      markDriveChanged(
+        ['senada_tickets.json', 'senada_server_config.json'],
+        `Sinkronisasi ${merged.totalCount} data tiket selesai. Simpan pembaruan ini ke file server Google Drive (${DRIVE_SERVER_FOLDER_NAME})?`
+      );
+
       onProgress?.(
         100,
         `Sinkronisasi selesai! ${merged.totalCount} data tersimpan di server aplikasi dan langsung dapat diakses perangkat lain.`
@@ -2540,6 +3218,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (srvRes.db) {
         applyServerDb(srvRes.db);
       }
+
+      markDriveChanged(
+        ['senada_tickets.json', 'senada_server_config.json'],
+        `Impor Excel (${merged.totalCount} tiket) berhasil diproses tanpa membebani kuota Firebase. Simpan data terbaru ini ke folder server Google Drive (${DRIVE_SERVER_FOLDER_NAME})?`
+      );
 
       onProgress?.(100, `Impor selesai! ${merged.totalCount} data tersimpan di server aplikasi.`);
 
@@ -2705,6 +3388,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } catch (srvErr) {
         console.warn('Server clear-synced error:', srvErr);
       }
+
+      markDriveChanged(
+        ['senada_tickets.json', 'senada_server_config.json'],
+        `Data tiket yang belum disampling telah dihapus. Perbarui file server di Google Drive (${DRIVE_SERVER_FOLDER_NAME}) agar tautan sinkronisasi juga terhapus di Drive?`
+      );
 
       const baseMessage =
         serverMessage ||
@@ -2938,6 +3626,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         recordLocalEvalUpsert(newEvaluation);
       }
     });
+    markDriveChanged(['senada_evaluations.json', 'senada_tickets.json', 'senada_server_config.json']);
 
     return newEvaluation;
   };
@@ -3112,6 +3801,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         recordLocalEvalDelete(target.id);
         console.warn('Server reset evaluation error:', srvErr);
       }
+      markDriveChanged(['senada_evaluations.json', 'senada_tickets.json', 'senada_server_config.json']);
 
       return {
         success: true,
@@ -4342,6 +5032,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         clearLocalEvalUpsertsBatch(newEvaluations.map((ev) => ev.id));
       }
 
+      markDriveChanged(
+        ['senada_evaluations.json', 'senada_tickets.json', 'senada_server_config.json'],
+        `Berhasil memproses ${newEvaluations.length} data hasil sampling dari Excel tanpa menggunakan kuota Firebase. Simpan ${updatedEvals.length.toLocaleString()} total evaluasi & ${allUpdatedTickets.length.toLocaleString()} tiket ke folder server Google Drive (${DRIVE_SERVER_FOLDER_NAME}) sekarang?`
+      );
+
       const rebuttableCount = newEvaluations.filter(
         (ev) => ev.status === 'MENUNGGU_REVIEW_PETUGAS'
       ).length;
@@ -4615,6 +5310,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         recordLocalEvalUpsert(updatedEval);
       }
     });
+    markDriveChanged(['senada_calibrations.json', 'senada_evaluations.json', 'senada_server_config.json']);
 
     return newCalibration;
   };
@@ -4862,6 +5558,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         firestoreQuotaExceeded,
         isFirebaseConnected,
         firebaseError,
+        driveUserEmail,
+        isDriveTokenReady,
+        isDriveBusy,
+        driveDiscovery,
+        driveServerMeta,
+        drivePendingSync,
+        driveStatusNotice,
+        clearDriveStatusNotice,
+        pendingDriveConfirm,
+        signInGoogleDrive,
+        signOutGoogleDrive,
+        refreshDriveServerDiscovery,
+        loadDataFromGoogleDrive,
+        requestCreateDriveServer,
+        requestSaveToGoogleDrive,
+        requestDeleteDriveServer,
+        cancelDriveConfirm,
+        confirmDriveAction,
+        migrateSamplingFromFirebaseToDrive,
       }}
     >
       {children}

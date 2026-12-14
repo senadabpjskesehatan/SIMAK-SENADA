@@ -20,6 +20,7 @@ import {
   clearAllDataInDb,
   mergeLocalStateInDb,
   setFirestoreWriteQuotaDateInDb,
+  setDriveServerMetadataInDb,
   saveServerDb,
   ServerDatabase,
 } from './src/serverDb';
@@ -28,6 +29,20 @@ import {
   deduplicateEvaluationsByTicketNumber,
   deduplicateTicketsPrioritizingSampled,
 } from './src/utils/ticketDedupeUtils';
+import {
+  DRIVE_SERVER_FILE_NAMES,
+  DRIVE_SERVER_FOLDER_NAME,
+  DriveAuthExpiredError,
+  DriveMasterAccountMismatchError,
+  MASTER_DRIVE_EMAIL,
+  createDriveServerFolderAndFiles,
+  discoverDriveServer,
+  loadServerDbFromDrive,
+  saveServerDbToDrive,
+  trashDriveServerFolder,
+  verifyDriveMasterAccount,
+} from './src/services/googleDriveServer';
+import { DriveServerFileName } from './src/types';
 
 dotenv.config({ quiet: true });
 
@@ -632,6 +647,7 @@ app.get('/api/data/events', (_req, res) => {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
     'Access-Control-Allow-Origin': '*',
   });
   res.write('\n');
@@ -888,6 +904,7 @@ app.post('/api/data/sync-state', (req, res) => {
       const sanitizedState = Object.fromEntries(
         Object.entries(state).filter(([, v]) => v !== undefined)
       ) as Partial<ServerDatabase>;
+      const replaceFromDrive = Boolean(body.replaceFromDrive);
       const isClearingAll =
         sanitizedState.sheetConfig?.status === 'cleared' &&
         Array.isArray(sanitizedState.tickets) &&
@@ -895,7 +912,7 @@ app.post('/api/data/sync-state', (req, res) => {
         Array.isArray(sanitizedState.evaluations) &&
         sanitizedState.evaluations.length === 0;
       const isExplicitTicketReplace =
-        isClearingAll || sanitizedState.sheetConfig?.syncMode === 'use_data';
+        replaceFromDrive || isClearingAll || sanitizedState.sheetConfig?.syncMode === 'use_data';
 
       const merged: ServerDatabase = {
         ...current,
@@ -906,20 +923,25 @@ app.post('/api/data/sync-state', (req, res) => {
       const deletedSet = new Set<string>(merged.deletedEvaluationIds || []);
       const combinedEvals = isClearingAll
         ? []
-        : Array.isArray(sanitizedState.evaluations)
-          ? [...(current.evaluations || []), ...sanitizedState.evaluations]
-          : current.evaluations || [];
+        : replaceFromDrive && Array.isArray(sanitizedState.evaluations)
+          ? sanitizedState.evaluations
+          : Array.isArray(sanitizedState.evaluations)
+            ? [...(current.evaluations || []), ...sanitizedState.evaluations]
+            : current.evaluations || [];
       const evalDedupe = deduplicateEvaluationsByTicketNumber(combinedEvals, deletedSet);
-      const preservedCurrentSampled = !isClearingAll
-        ? (current.tickets || []).filter((t) => Boolean(t.sampled))
-        : [];
+      const preservedCurrentSampled =
+        !isClearingAll && !replaceFromDrive
+          ? (current.tickets || []).filter((t) => Boolean(t.sampled))
+          : [];
       const combinedTickets = isClearingAll
         ? []
-        : isExplicitTicketReplace
-          ? [...(sanitizedState.tickets || []), ...preservedCurrentSampled]
-          : Array.isArray(sanitizedState.tickets)
-            ? [...(current.tickets || []), ...sanitizedState.tickets]
-            : current.tickets || [];
+        : replaceFromDrive && Array.isArray(sanitizedState.tickets)
+          ? sanitizedState.tickets
+          : isExplicitTicketReplace
+            ? [...(sanitizedState.tickets || []), ...preservedCurrentSampled]
+            : Array.isArray(sanitizedState.tickets)
+              ? [...(current.tickets || []), ...sanitizedState.tickets]
+              : current.tickets || [];
       const ticketDedupe = deduplicateTicketsPrioritizingSampled(
         combinedTickets,
         evalDedupe.evaluations,
@@ -981,6 +1003,260 @@ app.post('/api/data/quota-status', (req, res) => {
   } catch (err: any) {
     console.error('Error updating quota-status in server:', err);
     res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui status kuota server' });
+  }
+});
+
+// 15. POST Persist Non-Secret Google Drive Server Metadata
+app.post('/api/data/drive-metadata', (req, res) => {
+  try {
+    const metadata = req.body?.driveServer ?? null;
+    const db = setDriveServerMetadataInDb(metadata);
+    broadcastDbUpdate(db);
+    res.json({ success: true, driveServer: db.driveServer || null, db });
+  } catch (err: any) {
+    console.error('Error updating drive-metadata in server:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal menyimpan metadata Google Drive server' });
+  }
+});
+
+// ==========================================
+// CENTRALIZED GOOGLE DRIVE SERVER RELAY (Locked to alexandernorpa@gmail.com)
+// Other users & devices across any IP/public network automatically sync via /api/data & SSE.
+// ==========================================
+
+async function authenticateMasterDriveRequest(
+  req: express.Request,
+  res: express.Response
+): Promise<{ token: string; email: string } | null> {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim();
+  if (!token) {
+    res.status(401).json({
+      success: false,
+      code: 'DRIVE_TOKEN_MISSING',
+      error: `Token Google Drive tidak ditemukan. Silakan masuk menggunakan akun pusat ${MASTER_DRIVE_EMAIL}.`,
+    });
+    return null;
+  }
+
+  try {
+    const verified = await verifyDriveMasterAccount(token);
+    return { token, email: verified.email };
+  } catch (err: any) {
+    if (err instanceof DriveAuthExpiredError) {
+      res.status(401).json({
+        success: false,
+        code: 'DRIVE_TOKEN_EXPIRED',
+        error: err.message,
+      });
+      return null;
+    }
+    if (err instanceof DriveMasterAccountMismatchError) {
+      res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_EMAIL',
+        error: `${err.message} User lain tidak perlu sinkron Gmail karena seluruh data otomatis diakses melalui server aplikasi.`,
+      });
+      return null;
+    }
+    res.status(502).json({
+      success: false,
+      error: err?.message || 'Gagal memverifikasi sesi Google Drive.',
+    });
+    return null;
+  }
+}
+
+function handleDriveRouteError(res: express.Response, err: any, fallback: string) {
+  if (err instanceof DriveAuthExpiredError) {
+    return res.status(401).json({ success: false, code: 'DRIVE_TOKEN_EXPIRED', error: err.message });
+  }
+  if (err instanceof DriveMasterAccountMismatchError) {
+    return res.status(403).json({ success: false, code: 'FORBIDDEN_EMAIL', error: err.message });
+  }
+  return res.status(500).json({ success: false, error: err?.message || fallback });
+}
+
+app.post('/api/drive/discover', async (req, res) => {
+  const auth = await authenticateMasterDriveRequest(req, res);
+  if (!auth) return;
+  try {
+    const discovery = await discoverDriveServer(auth.token);
+    res.json({ success: true, email: auth.email, discovery, db: getServerDb() });
+  } catch (err: any) {
+    console.error('Error /api/drive/discover:', err);
+    handleDriveRouteError(res, err, 'Gagal memeriksa folder server Google Drive.');
+  }
+});
+
+app.post('/api/drive/sync', async (req, res) => {
+  const auth = await authenticateMasterDriveRequest(req, res);
+  if (!auth) return;
+  try {
+    const mode = req.body?.mode === 'create' ? 'create' : 'sync';
+    const rawTargets = Array.isArray(req.body?.targetFiles) ? req.body.targetFiles : [...DRIVE_SERVER_FILE_NAMES];
+    const targetFiles = rawTargets.filter((f: unknown): f is DriveServerFileName =>
+      DRIVE_SERVER_FILE_NAMES.includes(f as DriveServerFileName)
+    );
+    const effectiveTargets: DriveServerFileName[] =
+      targetFiles.length > 0 ? targetFiles : [...DRIVE_SERVER_FILE_NAMES];
+
+    const db = getServerDb();
+    const nextVersion = (db.version || 0) + 1;
+    const snapshot = {
+      version: nextVersion,
+      lastUpdated: db.lastUpdated,
+      users: db.users,
+      indicators: db.indicators,
+      tickets: db.tickets,
+      evaluations: db.evaluations,
+      calibrations: db.calibrations,
+      sheetConfig: db.sheetConfig,
+      deletedEvaluationIds: db.deletedEvaluationIds || [],
+    };
+
+    const currentDiscovery = await discoverDriveServer(auth.token);
+    const result =
+      mode === 'create' || !currentDiscovery.folder
+        ? await createDriveServerFolderAndFiles(
+            auth.token,
+            snapshot,
+            auth.email,
+            currentDiscovery.folder,
+            currentDiscovery.files,
+            nextVersion
+          )
+        : await saveServerDbToDrive(
+            auth.token,
+            currentDiscovery,
+            snapshot,
+            effectiveTargets,
+            auth.email,
+            nextVersion
+          );
+
+    db.driveServer = {
+      ...result.metadata,
+      accountEmail: auth.email,
+      syncedServerVersion: nextVersion,
+    };
+    saveServerDb(db);
+    broadcastDbUpdate(db);
+
+    res.json({
+      success: true,
+      email: auth.email,
+      discovery: result.discovery,
+      metadata: db.driveServer,
+      db,
+    });
+  } catch (err: any) {
+    console.error('Error /api/drive/sync:', err);
+    handleDriveRouteError(res, err, 'Gagal menyimpan data server ke Google Drive.');
+  }
+});
+
+app.post('/api/drive/load', async (req, res) => {
+  const auth = await authenticateMasterDriveRequest(req, res);
+  if (!auth) return;
+  try {
+    const discovery = await discoverDriveServer(auth.token);
+    if (!discovery.folder) {
+      return res.status(404).json({
+        success: false,
+        error: `Folder "${DRIVE_SERVER_FOLDER_NAME}" belum ditemukan di Google Drive ${auth.email}.`,
+      });
+    }
+
+    const current = getServerDb();
+    const nextVersion = (current.version || 0) + 1;
+    const { db: loaded, metadata } = await loadServerDbFromDrive(
+      auth.token,
+      discovery,
+      auth.email,
+      nextVersion
+    );
+
+    const deletedSet = new Set<string>(loaded.deletedEvaluationIds || []);
+    const evalDedupe = deduplicateEvaluationsByTicketNumber(loaded.evaluations || [], deletedSet);
+    const ticketDedupe = deduplicateTicketsPrioritizingSampled(
+      loaded.tickets || [],
+      evalDedupe.evaluations,
+      deletedSet
+    );
+    const finalTickets = ensureSampledTicketsFromEvaluations(
+      ticketDedupe.tickets,
+      evalDedupe.evaluations,
+      deletedSet
+    );
+
+    const merged: ServerDatabase = {
+      ...current,
+      version: current.version || 0,
+      lastUpdated: loaded.lastUpdated || current.lastUpdated,
+      users: Array.isArray(loaded.users) && loaded.users.length > 0 ? loaded.users : current.users,
+      indicators:
+        Array.isArray(loaded.indicators) && loaded.indicators.length > 0
+          ? loaded.indicators
+          : current.indicators,
+      tickets: finalTickets,
+      evaluations: evalDedupe.evaluations,
+      calibrations: Array.isArray(loaded.calibrations) ? loaded.calibrations : [],
+      deletedEvaluationIds: Array.from(deletedSet),
+      sheetConfig: {
+        ...(loaded.sheetConfig || current.sheetConfig),
+        url: loaded.sheetConfig?.url ?? null,
+        totalSyncedRows: finalTickets.length,
+        totalEvaluations: evalDedupe.evaluations.length,
+        totalCalibrations: Array.isArray(loaded.calibrations) ? loaded.calibrations.length : 0,
+        syncRevision: Date.now(),
+      },
+      driveServer: {
+        ...metadata,
+        accountEmail: auth.email,
+        syncedServerVersion: nextVersion,
+      },
+    };
+
+    saveServerDb(merged);
+    broadcastDbUpdate(merged);
+
+    res.json({
+      success: true,
+      email: auth.email,
+      discovery,
+      metadata: merged.driveServer,
+      db: merged,
+    });
+  } catch (err: any) {
+    console.error('Error /api/drive/load:', err);
+    handleDriveRouteError(res, err, 'Gagal memuat data server dari Google Drive.');
+  }
+});
+
+app.post('/api/drive/delete', async (req, res) => {
+  const auth = await authenticateMasterDriveRequest(req, res);
+  if (!auth) return;
+  try {
+    const discovery = await discoverDriveServer(auth.token);
+    if (discovery.folder?.id) {
+      await trashDriveServerFolder(auth.token, discovery.folder.id);
+    }
+    const db = getServerDb();
+    delete db.driveServer;
+    saveServerDb(db);
+    broadcastDbUpdate(db);
+
+    res.json({
+      success: true,
+      email: auth.email,
+      discovery: { folder: null, files: {}, allFiles: [] },
+      db,
+    });
+  } catch (err: any) {
+    console.error('Error /api/drive/delete:', err);
+    handleDriveRouteError(res, err, 'Gagal menghapus folder server Google Drive.');
   }
 });
 

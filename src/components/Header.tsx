@@ -24,6 +24,7 @@ import {
   X,
   Lock,
   Clock,
+  HardDrive,
 } from 'lucide-react';
 import { UserRole } from '../types';
 import { ChangePasswordModal } from './ChangePasswordModal';
@@ -42,6 +43,10 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
     setActiveTab,
     pendingPetugasCount,
     pendingQaRebuttalCount,
+    drivePendingSync,
+    isDriveTokenReady,
+    driveDiscovery,
+    driveServerMeta,
   } = useApp();
 
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
@@ -132,6 +137,22 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
       label: 'Sinkron Excel & Google Sheet',
       icon: FileSpreadsheet,
       roles: ['qa'],
+    },
+    {
+      id: 'google-drive',
+      label: 'Server Google Drive',
+      icon: HardDrive,
+      roles: ['qa', 'admin'],
+      badge:
+        currentUser.role === 'admin' && drivePendingSync
+          ? '!'
+          : driveServerMeta?.folderId || (isDriveTokenReady && driveDiscovery?.folder)
+            ? 'OK'
+            : null,
+      badgeColor:
+        currentUser.role === 'admin' && drivePendingSync
+          ? 'bg-amber-500 text-white'
+          : 'bg-emerald-600 text-white',
     },
     {
       id: 'users-management',
