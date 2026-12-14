@@ -385,13 +385,27 @@ export function cleanTicketNumberText(val: any): string {
  * so unrated (0) rows stay null/empty (never coerced to 1) and are excluded from averages.
  */
 export function normalizeRating(val: any): number | null {
-  if (val === undefined || val === null) return null;
+  if (val === undefined || val === null || typeof val === 'boolean') return null;
   if (typeof val === 'number') {
-    if (isNaN(val) || val < 1 || val > 5) return null;
+    if (!Number.isFinite(val) || val < 1 || val > 5) return null;
     return Math.round(val * 10) / 10;
   }
   const trimmed = String(val).trim();
-  if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'null') return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    !trimmed ||
+    trimmed === '-' ||
+    /^-\s*\d/.test(trimmed) ||
+    lower === 'null' ||
+    lower === 'undefined' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === 'kosong' ||
+    lower === 'none' ||
+    lower === 'tidak ada'
+  ) {
+    return null;
+  }
 
   // Ignore date-like strings so dates never accidentally parse as ratings
   if (/^\d{1,4}[/-]\d{1,2}[/-]\d{2,4}/.test(trimmed)) return null;
@@ -405,7 +419,7 @@ export function normalizeRating(val: any): number | null {
   const match = trimmed.replace(',', '.').match(/([0-9]+(?:\.[0-9]+)?)/);
   if (!match) return null;
   const parsed = parseFloat(match[1]);
-  if (!isNaN(parsed) && parsed >= 1 && parsed <= 5) {
+  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 5) {
     return Math.round(parsed * 10) / 10;
   }
   return null;

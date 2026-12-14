@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { cleanCategory } from '../utils/csvParser';
+import { cleanCategory, normalizeRating } from '../utils/csvParser';
 import { buildAgentTeamMap, formatTeamLabel, isAgentInTeam } from '../utils/teamUtils';
 import { DashboardAnalysisView } from './DashboardAnalysisView';
 import { DashboardResetView } from './DashboardResetView';
@@ -117,19 +117,38 @@ export const DashboardView: React.FC = () => {
     ? Math.round((rebuttedEvaluations.length / sampledTickets) * 100)
     : 0;
 
-  // Participant Satisfaction (Rating 1-5 only; 0 and empty values are excluded)
-  const { averageCustomerRating, ratedTicketCount } = useMemo(() => {
-    const validRatings = filteredTickets
-      .filter((t) => t.rating !== null && t.rating !== undefined)
-      .map((t) => Number(t.rating))
-      .filter((r) => !isNaN(r) && r >= 1 && r <= 5);
-    if (validRatings.length === 0) {
-      return { averageCustomerRating: 0, ratedTicketCount: 0 };
+  // Participant Satisfaction CSAT = (Rating 4 + Rating 5) / Total Rating 1-5; 0, empty, null, and invalid values are excluded
+  const { satisfactionRate, satisfiedCount, ratedTicketCount, unratedTicketCount } = useMemo(() => {
+    let satisfied = 0;
+    let rated = 0;
+    let unrated = 0;
+
+    for (const t of filteredTickets) {
+      const validRating = normalizeRating(t?.rating);
+      if (validRating !== null) {
+        rated += 1;
+        if (validRating >= 4 && validRating <= 5) {
+          satisfied += 1;
+        }
+      } else {
+        unrated += 1;
+      }
     }
-    const sum = validRatings.reduce((acc, curr) => acc + curr, 0);
+
+    if (rated === 0) {
+      return {
+        satisfactionRate: 0,
+        satisfiedCount: 0,
+        ratedTicketCount: 0,
+        unratedTicketCount: unrated,
+      };
+    }
+
     return {
-      averageCustomerRating: Math.round((sum / validRatings.length) * 10) / 10,
-      ratedTicketCount: validRatings.length,
+      satisfactionRate: Math.round(((satisfied / rated) * 100) * 10 + Number.EPSILON) / 10,
+      satisfiedCount: satisfied,
+      ratedTicketCount: rated,
+      unratedTicketCount: unrated,
     };
   }, [filteredTickets]);
 
@@ -185,11 +204,9 @@ export const DashboardView: React.FC = () => {
     sourceTickets.forEach((t) => {
       const current = map.get(t.namaPetugas) || { total: 0, sampled: 0, scoreSum: 0, disputes: 0, ratings: [] };
       current.total += 1;
-      if (t.rating !== null && t.rating !== undefined) {
-        const ratingNum = Number(t.rating);
-        if (!isNaN(ratingNum) && ratingNum >= 1 && ratingNum <= 5) {
-          current.ratings.push(ratingNum);
-        }
+      const ratingNum = normalizeRating(t?.rating);
+      if (ratingNum !== null) {
+        current.ratings.push(ratingNum);
       }
       map.set(t.namaPetugas, current);
     });
@@ -207,7 +224,7 @@ export const DashboardView: React.FC = () => {
       .map(([name, stat]) => {
         const avgScore = stat.sampled > 0 ? Math.round((stat.scoreSum / stat.sampled) * 10) / 10 : 0;
         const avgRating = stat.ratings.length > 0
-          ? Math.round((stat.ratings.reduce((a, b) => a + b, 0) / stat.ratings.length) * 10) / 10
+          ? Math.round((stat.ratings.reduce((a, b) => a + b, 0) / stat.ratings.length) * 10 + Number.EPSILON) / 10
           : 0;
         return {
           name,
@@ -550,15 +567,21 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-slate-900">
-              {ratedTicketCount > 0 ? averageCustomerRating.toFixed(1) : '-'}
+              {ratedTicketCount > 0 ? `${satisfactionRate.toFixed(1)}%` : '-'}
             </span>
-            <span className="text-xs text-slate-400">/ 5.0 Bintang</span>
+            <span className="text-xs text-slate-400">
+              {ratedTicketCount > 0 ? `(${satisfiedCount} / ${ratedTicketCount} tiket)` : 'Rating 4 & 5 / 1–5'}
+            </span>
           </div>
           <div className="mt-2 flex items-center gap-1 text-[11px] text-slate-500">
             <span className="text-emerald-700 font-medium">
               {ratedTicketCount > 0
-                ? `Dari ${ratedTicketCount} ulasan terisi (skala 1–5)`
-                : 'Belum ada ulasan terisi (skala 1–5)'}
+                ? unratedTicketCount > 0
+                  ? `Rating 4 & 5 dari rating 1–5 (${unratedTicketCount} nilai 0/kosong tidak dihitung)`
+                  : `Rating 4 & 5 dari ${ratedTicketCount} tiket berating 1–5`
+                : unratedTicketCount > 0
+                  ? `Belum ada rating 1–5 (${unratedTicketCount} nilai 0/kosong tidak dihitung)`
+                  : 'Belum ada data rating 1–5'}
             </span>
           </div>
         </div>
