@@ -106,68 +106,22 @@ const LOCAL_EVAL_UPSERTS_KEY = 'senada_local_eval_upserts_v1';
 const LOCAL_EVAL_DELETES_KEY = 'senada_local_eval_deletes_v1';
 const LOCAL_CAL_UPSERTS_KEY = 'senada_local_cal_upserts_v1';
 
-const isPersistedQuotaExceededToday = (): boolean => {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return false;
-    return window.localStorage.getItem(QUOTA_DATE_KEY) === getPacificDateStr();
-  } catch {
-    return false;
-  }
-};
+const isPersistedQuotaExceededToday = (): boolean => false;
 
-let firestoreQuotaExceededGlobal = isPersistedQuotaExceededToday();
-let serverReportedQuotaDate = '';
-let hasReportedQuotaToServerToday = false;
+let firestoreQuotaExceededGlobal = false;
 const quotaListeners = new Set<(exceeded: boolean) => void>();
 
-const reportQuotaDateToServer = (dateStr: string | null) => {
-  try {
-    if (typeof fetch === 'undefined') return;
-    if (dateStr) {
-      if (hasReportedQuotaToServerToday && serverReportedQuotaDate === dateStr) return;
-      hasReportedQuotaToServerToday = true;
-      serverReportedQuotaDate = dateStr;
-    } else {
-      hasReportedQuotaToServerToday = false;
-      serverReportedQuotaDate = '';
-    }
-    fetch('/api/data/quota-status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date: dateStr }),
-    }).catch(() => {});
-  } catch {
-    // ignore network errors in static/offline hosting
-  }
-};
-
-export const notifyQuotaExceeded = (exceeded = true, syncToServer = true) => {
-  const todayPacific = getPacificDateStr();
+export const notifyQuotaExceeded = (_exceeded = false, _syncToServer = false) => {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      if (exceeded) {
-        window.localStorage.setItem(QUOTA_DATE_KEY, todayPacific);
-      } else {
-        window.localStorage.removeItem(QUOTA_DATE_KEY);
-      }
+      window.localStorage.removeItem(QUOTA_DATE_KEY);
     }
   } catch {
     // ignore storage errors
   }
-  if (exceeded) {
-    if (syncToServer) {
-      disableNetwork(db).catch(() => {});
-      reportQuotaDateToServer(todayPacific);
-    }
-  } else {
-    enableNetwork(db).catch(() => {});
-    if (syncToServer) {
-      reportQuotaDateToServer(null);
-    }
-  }
-  if (firestoreQuotaExceededGlobal !== exceeded) {
-    firestoreQuotaExceededGlobal = exceeded;
-    quotaListeners.forEach((l) => l(exceeded));
+  if (firestoreQuotaExceededGlobal) {
+    firestoreQuotaExceededGlobal = false;
+    quotaListeners.forEach((l) => l(false));
   }
 };
 
@@ -1131,29 +1085,24 @@ export function mergeTicketsList(
 }
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  // Firestore Quota & Connection tracker
-  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState(firestoreQuotaExceededGlobal);
-  const [isFirebaseConnected, setIsFirebaseConnected] = useState(true);
+  // Server-only persistence status (Firebase Firestore disabled to avoid quota warnings)
+  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState(false);
+  const [isFirebaseConnected, setIsFirebaseConnected] = useState(false);
   const [firebaseError, setFirebaseError] = useState<string | null>(null);
 
   useEffect(() => {
-    const listener = (val: boolean) => setFirestoreQuotaExceeded(val);
-    quotaListeners.add(listener);
-    return () => {
-      quotaListeners.delete(listener);
-    };
-  }, []);
-
-  useEffect(() => {
-    testFirestoreConnection().then((res) => {
-      setIsFirebaseConnected(res.connected);
-      isFirebaseConnectedRef.current = res.connected;
-      if (!res.connected && res.error) {
-        setFirebaseError(res.error);
-      } else {
-        setFirebaseError(null);
+    setFirestoreQuotaExceeded(false);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(QUOTA_DATE_KEY);
       }
-    });
+    } catch {
+      // ignore
+    }
+    disableNetwork(db).catch(() => {});
+    isFirebaseConnectedRef.current = false;
+    setIsFirebaseConnected(false);
+    setFirebaseError(null);
   }, []);
 
   // Session expired notification state
@@ -1203,44 +1152,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
     return INITIAL_USERS;
   });
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, 'users'),
-      async (snapshot) => {
-        const usersList: User[] = [];
-        snapshot.forEach((doc) => {
-          usersList.push(doc.data() as User);
-        });
-        if (usersList.length > 0) {
-          setUsers(usersList);
-          safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(usersList));
-        } else if (!snapshot.metadata.fromCache) {
-          // Only seed defaults when confirmed empty on Firestore server (never overwrite on cold cache or updates)
-          try {
-            const serverSnap = await getDocsFromServer(collection(db, 'users'));
-            if (serverSnap.empty) {
-              if (!firestoreQuotaExceededGlobal) {
-                const batchItems = INITIAL_USERS.map((u) => ({
-                  path: 'users',
-                  id: u.id,
-                  data: u,
-                }));
-                await batchSetDocs(batchItems);
-              }
-              setUsers(INITIAL_USERS);
-            }
-          } catch {
-            // Keep existing users on network error
-          }
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'users');
-        setUsers((prev) => (prev.length > 0 ? prev : INITIAL_USERS));
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Users list synced with Express server & localStorage cache
 
   // 3. Active Tab
   const [activeTab, setActiveTab] = useState<string>('dashboard');
@@ -1259,47 +1171,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return INITIAL_INDICATORS;
   });
 
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, 'indicators'),
-      async (snapshot) => {
-        const indList: Indicator[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          indList.push({ ...data, id: docSnap.id || data.id } as Indicator);
-        });
-        if (indList.length > 0) {
-          indList.sort((a, b) => {
-            const noA = a.nomorSOP ?? 999;
-            const noB = b.nomorSOP ?? 999;
-            if (noA !== noB) return noA - noB;
-            return a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: 'base' });
-          });
-          setIndicators(indList);
-          safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(indList));
-        } else if (!snapshot.metadata.fromCache) {
-          try {
-            const serverSnap = await getDocsFromServer(collection(db, 'indicators'));
-            if (serverSnap.empty) {
-              if (!firestoreQuotaExceededGlobal) {
-                for (const ind of INITIAL_INDICATORS) {
-                  await safeSetDoc(doc(db, 'indicators', ind.id), ind);
-                }
-              }
-              setIndicators(INITIAL_INDICATORS);
-              safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(INITIAL_INDICATORS));
-            }
-          } catch {
-            // Keep existing indicators on network error
-          }
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'indicators');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Indicators synced with Express server & localStorage cache
 
   // 5. Tickets synced with Firebase Firestore & localStorage cache
   const [tickets, setTickets] = useState<Ticket[]>(() => {
@@ -1335,79 +1207,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(tickets));
   }, [tickets]);
 
-  // Real-time Firestore listener for tickets dataset (inline or chunked)
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      doc(db, 'tickets_data', 'current'),
-      async (docSnap) => {
-        setIsFirebaseConnected(true);
-        isFirebaseConnectedRef.current = true;
-        setFirebaseError(null);
-        if (!docSnap.metadata.fromCache) {
-          hasFirebaseTicketsHydratedRef.current = true;
-        }
-        if (!docSnap.exists()) return;
-        const data = docSnap.data();
-        if (!data) return;
-
-        const incomingRev = Number(data.syncRevision || 0);
-        const currentRev = Math.max(
-          lastFirebaseRevisionRef.current,
-          lastServerRevisionRef.current,
-          Number(latestSheetConfigRef.current?.syncRevision || 0)
-        );
-        if (currentRev > 0 && incomingRev < currentRev) {
-          return;
-        }
-        if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
-          return;
-        }
-        if (
-          data.chunked === true &&
-          data.chunkBatchId &&
-          lastLoadedBatchRef.current === data.chunkBatchId &&
-          incomingRev <= lastFirebaseRevisionRef.current
-        ) {
-          return;
-        }
-
-        try {
-          const loaded = await loadTicketsFromFirestoreData(data, false);
-          if (loaded !== null) {
-            if (loaded.length > 0 || data.cleared) {
-              hasFirebaseTicketsHydratedRef.current = true;
-              if (data.chunked && data.chunkBatchId) {
-                lastLoadedBatchRef.current = data.chunkBatchId;
-              }
-              if (incomingRev > lastFirebaseRevisionRef.current) {
-                lastFirebaseRevisionRef.current = incomingRev;
-              }
-              if (incomingRev > lastFirebaseConfigRevRef.current) {
-                lastFirebaseConfigRevRef.current = incomingRev;
-              }
-              const reconciled = reconcileTicketsWithEvaluations(
-                loaded,
-                latestEvaluationsRef.current,
-                false
-              );
-              setTickets(reconciled);
-              latestTicketsRef.current = reconciled;
-              safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
-            }
-          }
-        } catch (err: any) {
-          handleFirestoreError(err, OperationType.GET, 'ticket_chunks');
-        }
-      },
-      (error) => {
-        setIsFirebaseConnected(false);
-        isFirebaseConnectedRef.current = false;
-        setFirebaseError(error?.message || 'Koneksi Firestore terganggu');
-        handleFirestoreError(error, OperationType.GET, 'tickets_data/current');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Tickets dataset hydrated & updated from Express server + SSE
 
   // 6. Sampling Evaluations synced with Firebase Firestore & localStorage cache
   const [evaluations, setEvaluations] = useState<SamplingEvaluation[]>(() => {
@@ -1427,47 +1227,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evaluations));
   }, [evaluations]);
 
-  // Real-time Firestore listener for sampling evaluations
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, 'evaluations'),
-      (snapshot) => {
-        const evalList: SamplingEvaluation[] = [];
-        snapshot.forEach((docSnap) => {
-          evalList.push(normalizeSyncedEvaluationForRead(docSnap.data() as SamplingEvaluation));
-        });
-        // Avoid wiping cached evaluations if snapshot is transiently empty from local cache before server confirms
-        if (evalList.length === 0 && snapshot.metadata.fromCache && latestEvaluationsRef.current.length > 0) {
-          return;
-        }
-        const serverAheadOfFirebase =
-          lastServerRevisionRef.current > lastFirebaseConfigRevRef.current;
-        const mergedEvalList = mergeEvaluationsWithLocal(
-          evalList,
-          latestEvaluationsRef.current,
-          firestoreQuotaExceededGlobal || serverAheadOfFirebase
-        );
-        setEvaluations(mergedEvalList);
-        latestEvaluationsRef.current = mergedEvalList;
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(mergedEvalList));
-
-        const reconciledTickets = reconcileTicketsWithEvaluations(
-          latestTicketsRef.current,
-          mergedEvalList,
-          !snapshot.metadata.fromCache
-        );
-        if (reconciledTickets !== latestTicketsRef.current) {
-          latestTicketsRef.current = reconciledTickets;
-          setTickets(reconciledTickets);
-          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciledTickets));
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'evaluations');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Evaluations hydrated & updated from Express server + SSE
 
   // 7. Calibrations synced with Firebase Firestore & localStorage cache
   const [calibrations, setCalibrations] = useState<CalibrationRecord[]>(() => {
@@ -1487,35 +1247,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calibrations));
   }, [calibrations]);
 
-  // Real-time Firestore listener for calibrations
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, 'calibrations'),
-      (snapshot) => {
-        const calList: CalibrationRecord[] = [];
-        snapshot.forEach((docSnap) => {
-          calList.push(normalizeSyncedCalibrationForRead(docSnap.data() as CalibrationRecord));
-        });
-        if (calList.length === 0 && snapshot.metadata.fromCache && latestCalibrationsRef.current.length > 0) {
-          return;
-        }
-        const serverAheadOfFirebase =
-          lastServerRevisionRef.current > lastFirebaseConfigRevRef.current;
-        const mergedCalList = mergeCalibrationsWithLocal(
-          calList,
-          latestCalibrationsRef.current,
-          firestoreQuotaExceededGlobal || serverAheadOfFirebase
-        );
-        setCalibrations(mergedCalList);
-        latestCalibrationsRef.current = mergedCalList;
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCalList));
-      },
-      (error) => {
-        handleFirestoreError(error, 'onSnapshot', 'calibrations');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Calibrations hydrated & updated from Express server + SSE
 
   // 8. Google Sheet config synced with Firebase Firestore & localStorage cache
   const [sheetConfig, setSheetConfig] = useState<GoogleSheetConfig>(() => {
@@ -1542,47 +1274,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
   }, [sheetConfig]);
 
-  // Real-time Firestore listener for sheet config
-  useEffect(() => {
-    const unsubscribe = onSnapshot(
-      doc(db, 'config', 'sheetConfig'),
-      (docSnap) => {
-        setIsFirebaseConnected(true);
-        isFirebaseConnectedRef.current = true;
-        if (!docSnap.metadata.fromCache) {
-          hasFirebaseConfigHydratedRef.current = true;
-        }
-        if (!docSnap.exists()) return;
-        const cfg = docSnap.data() as GoogleSheetConfig;
-        if (!cfg || typeof cfg !== 'object') return;
-        const incomingRev = Number(cfg.syncRevision || 0);
-        const currentRev = Math.max(
-          lastFirebaseRevisionRef.current,
-          lastServerRevisionRef.current,
-          Number(latestSheetConfigRef.current?.syncRevision || 0)
-        );
-        if (currentRev > 0 && incomingRev < currentRev) {
-          return;
-        }
-        if (firestoreQuotaExceededGlobal && currentRev > 0 && incomingRev <= currentRev) {
-          return;
-        }
-        if (incomingRev > lastFirebaseRevisionRef.current) {
-          lastFirebaseRevisionRef.current = incomingRev;
-        }
-        if (incomingRev > lastFirebaseConfigRevRef.current) {
-          lastFirebaseConfigRevRef.current = incomingRev;
-        }
-        setSheetConfig(cfg);
-        latestSheetConfigRef.current = cfg;
-        safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, 'config/sheetConfig');
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+  // Sheet config hydrated & updated from Express server + SSE
 
   const [isFirebaseSyncing, setIsFirebaseSyncing] = useState(false);
 
@@ -1596,9 +1288,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const lastFirebaseRevisionRef = useRef<number>(0);
   const lastFirebaseConfigRevRef = useRef<number>(0);
   const lastServerRevisionRef = useRef<number>(0);
+  const lastServerVersionRef = useRef<number>(0);
   const hasFirebaseTicketsHydratedRef = useRef<boolean>(false);
   const hasFirebaseConfigHydratedRef = useRef<boolean>(false);
-  const isFirebaseConnectedRef = useRef<boolean>(true);
+  const isFirebaseConnectedRef = useRef<boolean>(false);
   const lastLoadedBatchRef = useRef<string>('');
 
   useEffect(() => {
@@ -1799,81 +1492,39 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const applyServerDb = useCallback((dbData: any) => {
     if (!dbData || typeof dbData !== 'object') return;
 
-    const todayPacific = getPacificDateStr();
-    if (typeof dbData.firestoreWriteQuotaDate === 'string' && dbData.firestoreWriteQuotaDate) {
-      serverReportedQuotaDate = dbData.firestoreWriteQuotaDate;
-      if (dbData.firestoreWriteQuotaDate === todayPacific && !firestoreQuotaExceededGlobal) {
-        notifyQuotaExceeded(true, false);
-      }
-    }
-
+    const incomingVersion = Number(dbData.version || 0);
     const incomingCfg =
       dbData.sheetConfig && typeof dbData.sheetConfig === 'object'
         ? (dbData.sheetConfig as GoogleSheetConfig)
         : null;
-    const currentCfg = latestSheetConfigRef.current;
     const incomingRev = Number(incomingCfg?.syncRevision || 0);
+
+    // Ignore out-of-order older snapshots once a newer server version has already been applied
+    if (
+      lastServerVersionRef.current > 0 &&
+      incomingVersion > 0 &&
+      incomingVersion < lastServerVersionRef.current &&
+      incomingRev <= lastServerRevisionRef.current
+    ) {
+      return;
+    }
+
+    if (incomingVersion > lastServerVersionRef.current) {
+      lastServerVersionRef.current = incomingVersion;
+    }
     if (incomingRev > lastServerRevisionRef.current) {
       lastServerRevisionRef.current = incomingRev;
     }
-    const currentRev = Math.max(
-      Number(currentCfg?.syncRevision || 0),
-      lastFirebaseRevisionRef.current
-    );
 
-    const hasIncomingSyncedPayload =
-      (Array.isArray(dbData.tickets) && dbData.tickets.length > 0) ||
-      (Array.isArray(dbData.evaluations) && dbData.evaluations.length > 0) ||
-      (Array.isArray(dbData.calibrations) && dbData.calibrations.length > 0) ||
-      incomingCfg?.status === 'cleared';
-
-    // Never allow a fresh/empty server database snapshot (after redeploy/version update) to overwrite existing synced data
-    if (!hasIncomingSyncedPayload && incomingRev === 0) {
-      return;
-    }
-
-    const serverIsNewerThanFirebase =
-      incomingRev > 0 && incomingRev > lastFirebaseConfigRevRef.current;
-
-    // Firebase Firestore is authoritative across devices & IPs whenever connected, not quota-exceeded, and not behind the server DB.
-    const firebaseAuthoritativeReady =
-      !firestoreQuotaExceededGlobal &&
-      !serverIsNewerThanFirebase &&
-      isFirebaseConnectedRef.current &&
-      (hasFirebaseTicketsHydratedRef.current || hasFirebaseConfigHydratedRef.current);
-
-    if (firebaseAuthoritativeReady && incomingRev <= currentRev) {
-      return;
-    }
-    if (currentRev > 0 && incomingRev > 0 && incomingRev < currentRev) {
-      return;
-    }
-    if (currentRev > 0 && incomingRev === 0 && !serverIsNewerThanFirebase) {
-      return;
-    }
-    if (!firestoreQuotaExceededGlobal && isFirebaseConnectedRef.current && incomingRev === 0) {
-      return;
-    }
-
-    const canHydrateUsersFromServer =
-      Array.isArray(dbData.users) &&
-      dbData.users.length > 0 &&
-      (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal || serverIsNewerThanFirebase);
-    if (canHydrateUsersFromServer) {
+    if (Array.isArray(dbData.users) && dbData.users.length > 0) {
       setUsers(dbData.users);
       safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(dbData.users));
     }
 
-    const canHydrateIndicatorsFromServer =
-      Array.isArray(dbData.indicators) &&
-      dbData.indicators.length > 0 &&
-      (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal || serverIsNewerThanFirebase);
-    if (canHydrateIndicatorsFromServer) {
+    if (Array.isArray(dbData.indicators) && dbData.indicators.length > 0) {
       setIndicators(dbData.indicators);
       safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(dbData.indicators));
     }
-
-    const shouldClearFromServer = incomingCfg?.status === 'cleared' && incomingRev > currentRev;
 
     if (Array.isArray(dbData.deletedEvaluationIds) && dbData.deletedEvaluationIds.length > 0) {
       const deletedIdsArr: string[] = (dbData.deletedEvaluationIds as unknown[])
@@ -1899,75 +1550,40 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     let nextMergedEvals = latestEvaluationsRef.current;
-    if (
-      Array.isArray(dbData.evaluations) &&
-      (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal || serverIsNewerThanFirebase)
-    ) {
-      const canApplyServerEvals =
-        incomingRev > currentRev ||
-        serverIsNewerThanFirebase ||
-        (dbData.evaluations.length > 0 && incomingRev >= currentRev) ||
-        (dbData.evaluations.length > 0 && latestEvaluationsRef.current.length === 0) ||
-        shouldClearFromServer;
-      if (canApplyServerEvals) {
-        const normalizedEvals = (dbData.evaluations as SamplingEvaluation[]).map(normalizeSyncedEvaluationForRead);
-        nextMergedEvals = mergeEvaluationsWithLocal(normalizedEvals, latestEvaluationsRef.current, false);
-        setEvaluations(nextMergedEvals);
-        latestEvaluationsRef.current = nextMergedEvals;
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextMergedEvals));
-      }
+    if (Array.isArray(dbData.evaluations)) {
+      const normalizedEvals = (dbData.evaluations as SamplingEvaluation[]).map(normalizeSyncedEvaluationForRead);
+      nextMergedEvals = mergeEvaluationsWithLocal(normalizedEvals, latestEvaluationsRef.current, false);
+      setEvaluations(nextMergedEvals);
+      latestEvaluationsRef.current = nextMergedEvals;
+      safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextMergedEvals));
     }
-    if (
-      Array.isArray(dbData.calibrations) &&
-      (!hasFirebaseTicketsHydratedRef.current || firestoreQuotaExceededGlobal || serverIsNewerThanFirebase)
-    ) {
-      const canApplyServerCals =
-        incomingRev > currentRev ||
-        serverIsNewerThanFirebase ||
-        (dbData.calibrations.length > 0 && incomingRev >= currentRev) ||
-        (dbData.calibrations.length > 0 && latestCalibrationsRef.current.length === 0) ||
-        shouldClearFromServer;
-      if (canApplyServerCals) {
-        const normalizedCals = (dbData.calibrations as CalibrationRecord[]).map(
-          normalizeSyncedCalibrationForRead
-        );
-        const mergedCals = mergeCalibrationsWithLocal(normalizedCals, latestCalibrationsRef.current, false);
-        setCalibrations(mergedCals);
-        latestCalibrationsRef.current = mergedCals;
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCals));
-      }
-    }
-    if (Array.isArray(dbData.tickets)) {
-      const canApplyServerTickets =
-        (dbData.tickets.length > 0 && (incomingRev > currentRev || serverIsNewerThanFirebase)) ||
-        (dbData.tickets.length > 0 && latestTicketsRef.current.length === 0 && !hasFirebaseTicketsHydratedRef.current) ||
-        shouldClearFromServer;
 
-      if (canApplyServerTickets) {
-        const preserved = reconcileTicketsWithEvaluations(
-          dbData.tickets.map(normalizeSyncedTicketForRead),
-          nextMergedEvals,
-          true
-        );
-        setTickets(preserved);
-        latestTicketsRef.current = preserved;
-        safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(preserved));
-      } else if (nextMergedEvals !== latestEvaluationsRef.current) {
-        const reconciled = reconcileTicketsWithEvaluations(latestTicketsRef.current, nextMergedEvals, true);
-        if (reconciled !== latestTicketsRef.current) {
-          setTickets(reconciled);
-          latestTicketsRef.current = reconciled;
-          safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
-        }
-      }
+    if (Array.isArray(dbData.calibrations)) {
+      const normalizedCals = (dbData.calibrations as CalibrationRecord[]).map(
+        normalizeSyncedCalibrationForRead
+      );
+      const mergedCals = mergeCalibrationsWithLocal(normalizedCals, latestCalibrationsRef.current, false);
+      setCalibrations(mergedCals);
+      latestCalibrationsRef.current = mergedCals;
+      safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCals));
     }
-    if (incomingCfg && (incomingRev > currentRev || serverIsNewerThanFirebase)) {
-      if (incomingRev > lastFirebaseRevisionRef.current) {
-        lastFirebaseRevisionRef.current = incomingRev;
-      }
+
+    if (Array.isArray(dbData.tickets)) {
+      const preserved = reconcileTicketsWithEvaluations(
+        dbData.tickets.map(normalizeSyncedTicketForRead),
+        nextMergedEvals,
+        true
+      );
+      setTickets(preserved);
+      latestTicketsRef.current = preserved;
+      safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(preserved));
+    }
+
+    if (incomingCfg) {
       const mergedCfg: GoogleSheetConfig = {
-        ...currentCfg,
         ...incomingCfg,
+        url: incomingCfg.url ?? null,
+        totalSyncedRows: Array.isArray(dbData.tickets) ? dbData.tickets.length : latestTicketsRef.current.length,
         totalEvaluations: nextMergedEvals.length,
         totalCalibrations: latestCalibrationsRef.current.length,
       };
@@ -2156,8 +1772,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       calibrations: calUpsertsArr,
       deletedEvaluationIds: localDeletes,
     });
-    if (res && res.success && res.db) {
-      applyServerDb(res.db);
+    if (res && res.success) {
+      writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, {});
+      writeLocalJson(LOCAL_CAL_UPSERTS_KEY, {});
+      writeLocalJson(LOCAL_EVAL_DELETES_KEY, []);
+      if (res.db) {
+        applyServerDb(res.db);
+      }
     }
     return res;
   }, [callServerApi, applyServerDb]);
@@ -2166,200 +1787,35 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsFirebaseSyncing(true);
     setIsHydratingRemoteSync(true);
     try {
-      // Only clear persisted daily write-quota lock automatically after Pacific midnight rollover
-      if (
-        firestoreQuotaExceededGlobal &&
-        !isPersistedQuotaExceededToday() &&
-        serverReportedQuotaDate !== getPacificDateStr()
-      ) {
-        notifyQuotaExceeded(false);
-      }
-
-      // 1. Fetch sheet config directly from Firebase Firestore server
-      const cfgRef = doc(db, 'config', 'sheetConfig');
-      let cfgFromServer = true;
-      const cfgDoc = await getDocFromServer(cfgRef).catch(() => {
-        cfgFromServer = false;
-        return getDoc(cfgRef);
-      });
-      if (cfgFromServer) {
-        hasFirebaseConfigHydratedRef.current = true;
-      }
-      if (cfgDoc.exists()) {
-        const cfg = cfgDoc.data() as GoogleSheetConfig;
-        const incomingRev = Number(cfg?.syncRevision || 0);
-        if (incomingRev > lastFirebaseConfigRevRef.current) {
-          lastFirebaseConfigRevRef.current = incomingRev;
-        }
-        const currentLocalRev = Math.max(
-          lastFirebaseRevisionRef.current,
-          lastServerRevisionRef.current,
-          Number(latestSheetConfigRef.current?.syncRevision || 0)
-        );
-        if (!firestoreQuotaExceededGlobal || incomingRev > currentLocalRev) {
-          if (incomingRev >= currentLocalRev) {
-            if (cfgFromServer || incomingRev > lastFirebaseRevisionRef.current) {
-              lastFirebaseRevisionRef.current = incomingRev;
-            }
-            setSheetConfig(cfg);
-            latestSheetConfigRef.current = cfg;
-            safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(cfg));
-          }
-        }
-      }
-
-      const serverAheadOfFirebase =
-        lastServerRevisionRef.current > lastFirebaseConfigRevRef.current;
-
-      // 2. Fetch evaluations first so ticket reconciliation stays consistent
-      let evalFromServer = true;
-      const evalSnap = await getDocsFromServer(collection(db, 'evaluations')).catch(() => {
-        evalFromServer = false;
-        return getDocs(collection(db, 'evaluations'));
-      });
-      const evalList: SamplingEvaluation[] = [];
-      evalSnap.forEach((d) => evalList.push(normalizeSyncedEvaluationForRead(d.data() as SamplingEvaluation)));
-      let mergedEvalList = latestEvaluationsRef.current;
-      if (evalFromServer || evalList.length > 0) {
-        mergedEvalList = mergeEvaluationsWithLocal(
-          evalList,
-          latestEvaluationsRef.current,
-          firestoreQuotaExceededGlobal || serverAheadOfFirebase
-        );
-        setEvaluations(mergedEvalList);
-        latestEvaluationsRef.current = mergedEvalList;
-        safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(mergedEvalList));
-      }
-
-      // 3. Fetch tickets dataset directly from Firebase Firestore server (inline or chunked)
-      const ticketsRef = doc(db, 'tickets_data', 'current');
-      let ticketsFromServer = true;
-      const ticketDoc = await getDocFromServer(ticketsRef).catch(() => {
-        ticketsFromServer = false;
-        return getDoc(ticketsRef);
-      });
-      if (ticketsFromServer) {
-        hasFirebaseTicketsHydratedRef.current = true;
-      }
-      if (ticketDoc.exists()) {
-        const data = ticketDoc.data();
-        const rev = Number(data.syncRevision || 0);
-        if (rev > lastFirebaseConfigRevRef.current) {
-          lastFirebaseConfigRevRef.current = rev;
-        }
-        const currentLocalRev = Math.max(
-          lastFirebaseRevisionRef.current,
-          lastServerRevisionRef.current,
-          Number(latestSheetConfigRef.current?.syncRevision || 0)
-        );
-        const shouldSkipOldTickets =
-          (firestoreQuotaExceededGlobal || lastServerRevisionRef.current > rev) &&
-          latestTicketsRef.current.length > 0 &&
-          currentLocalRev > rev;
-
-        if (!shouldSkipOldTickets) {
-          const loaded = await loadTicketsFromFirestoreData(data, true);
-          if (loaded !== null && (loaded.length > 0 || (ticketsFromServer && data.cleared))) {
-            hasFirebaseTicketsHydratedRef.current = true;
-            if (rev > lastFirebaseRevisionRef.current) {
-              lastFirebaseRevisionRef.current = rev;
-            }
-            if (data.chunked && data.chunkBatchId) {
-              lastLoadedBatchRef.current = data.chunkBatchId;
-            }
-            const reconciled = reconcileTicketsWithEvaluations(loaded, mergedEvalList, evalFromServer);
-            setTickets(reconciled);
-            latestTicketsRef.current = reconciled;
-            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
-          }
-        } else {
-          const reconciled = reconcileTicketsWithEvaluations(latestTicketsRef.current, mergedEvalList, evalFromServer);
-          if (reconciled !== latestTicketsRef.current) {
-            setTickets(reconciled);
-            latestTicketsRef.current = reconciled;
-            safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(reconciled));
-          }
-        }
-      }
-
-      // 4. Fetch calibrations directly from Firebase Firestore server
-      let calFromServer = true;
-      const calSnap = await getDocsFromServer(collection(db, 'calibrations')).catch(() => {
-        calFromServer = false;
-        return getDocs(collection(db, 'calibrations'));
-      });
-      const calList: CalibrationRecord[] = [];
-      calSnap.forEach((d) => calList.push(normalizeSyncedCalibrationForRead(d.data() as CalibrationRecord)));
-      if (calFromServer || calList.length > 0) {
-        const mergedCalList = mergeCalibrationsWithLocal(
-          calList,
-          latestCalibrationsRef.current,
-          firestoreQuotaExceededGlobal || serverAheadOfFirebase
-        );
-        setCalibrations(mergedCalList);
-        latestCalibrationsRef.current = mergedCalList;
-        safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(mergedCalList));
-      }
-
-      setIsFirebaseConnected(true);
-      isFirebaseConnectedRef.current = true;
-      setFirebaseError(null);
-
-      // When write quota is exceeded, ensure local QA/device mutations are merged with the shared server DB
-      if (firestoreQuotaExceededGlobal) {
-        await pushLocalMutationsToServer();
-      }
-
-      return {
-        success: true,
-        message: firestoreQuotaExceededGlobal
-          ? `Sinkronisasi Mode Lokal & Server berhasil (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi).`
-          : `Sinkronisasi Firebase berhasil. Data terbaru (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi) telah diperbarui di aplikasi.`,
-        count: latestTicketsRef.current.length,
-      };
-    } catch (err: any) {
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded(true);
-      }
-      setIsFirebaseConnected(false);
-      isFirebaseConnectedRef.current = false;
-      setFirebaseError(err?.message || 'Gagal menyinkronkan data dari server Firebase.');
       await pushLocalMutationsToServer();
+      const res = await callServerApi('', 'GET');
+      if (res && res.success && res.db) {
+        applyServerDb(res.db);
+        return {
+          success: true,
+          message: `Sinkronisasi server berhasil (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi).`,
+          count: latestTicketsRef.current.length,
+        };
+      }
       return {
         success: false,
-        message: err?.message || 'Gagal menyinkronkan data dari server Firebase.',
+        message: 'Server aplikasi sedang tidak merespons. Menggunakan penyimpanan lokal sementara.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.message || 'Gagal menyinkronkan data dari server aplikasi.',
       };
     } finally {
       setIsFirebaseSyncing(false);
       setIsHydratingRemoteSync(false);
     }
-  }, [pushLocalMutationsToServer]);
+  }, [callServerApi, applyServerDb, pushLocalMutationsToServer]);
 
   const syncFromRemoteConfig = syncFirebaseCloudData;
 
-  // Initial Firebase Cloud Sync + Focus/Visibility Refresh for Cross-Device & Cross-IP Consistency
+  // Authoritative Server Sync (Initial hydration + Focus/Visibility refresh + SSE + Poll)
   useEffect(() => {
-    syncFirebaseCloudData();
-
-    let lastVisibilitySyncAt = Date.now();
-    const handleVisibilityRefresh = () => {
-      if (document.visibilityState === 'visible' && Date.now() - lastVisibilitySyncAt > 30000) {
-        lastVisibilitySyncAt = Date.now();
-        syncFirebaseCloudData();
-      }
-    };
-    window.addEventListener('visibilitychange', handleVisibilityRefresh);
-    window.addEventListener('focus', handleVisibilityRefresh);
-
-    return () => {
-      window.removeEventListener('visibilitychange', handleVisibilityRefresh);
-      window.removeEventListener('focus', handleVisibilityRefresh);
-    };
-  }, [syncFirebaseCloudData]);
-
-  // Secondary Local Server Sync (SSE + Fallback only when Firebase is offline or quota exceeded)
-  useEffect(() => {
-    // 1. Merge any device-local mutations first, then load from Server
     pushLocalMutationsToServer().then((mergeRes) => {
       if (!mergeRes) {
         callServerApi('', 'GET').then((res) => {
@@ -2370,7 +1826,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     });
 
-    // 2. Realtime updates via Server-Sent Events (SSE)
     let eventSource: EventSource | null = null;
     try {
       eventSource = new EventSource('/api/data/events');
@@ -2391,22 +1846,35 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.warn('[SSE] EventSource init error:', err);
     }
 
-    // 3. Fallback poll every 10 seconds only when quota exceeded or Firebase offline
-    const pollInterval = setInterval(() => {
-      if (!isFirebaseConnectedRef.current || firestoreQuotaExceededGlobal) {
+    let lastVisibilitySyncAt = Date.now();
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastVisibilitySyncAt > 5000) {
+        lastVisibilitySyncAt = Date.now();
         callServerApi('', 'GET').then((res) => {
           if (res && res.success && res.db) {
             applyServerDb(res.db);
           }
         });
       }
-    }, 10000);
+    };
+    window.addEventListener('visibilitychange', handleVisibilityRefresh);
+    window.addEventListener('focus', handleVisibilityRefresh);
+
+    const pollInterval = setInterval(() => {
+      callServerApi('', 'GET').then((res) => {
+        if (res && res.success && res.db) {
+          applyServerDb(res.db);
+        }
+      });
+    }, 15000);
 
     return () => {
       if (eventSource) {
         eventSource.close();
       }
       clearInterval(pollInterval);
+      window.removeEventListener('visibilitychange', handleVisibilityRefresh);
+      window.removeEventListener('focus', handleVisibilityRefresh);
     };
   }, [callServerApi, applyServerDb, pushLocalMutationsToServer]);
 
@@ -2432,11 +1900,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return nextUsers;
     });
 
-    try {
-      await safeSetDoc(doc(db, 'users', id), userObj);
-    } catch (e: any) {
-      console.warn('Firestore user sync deferred:', e);
-    }
     return { success: true };
   };
 
@@ -2452,11 +1915,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setCurrentUser((prev) => (prev ? { ...prev, ...updated } : prev));
     }
 
-    try {
-      await safeSetDoc(doc(db, 'users', id), updated, { merge: true });
-    } catch (e: any) {
-      console.warn('Firestore user update deferred:', e);
-    }
     return { success: true };
   };
 
@@ -2472,31 +1930,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return nextUsers;
     });
 
-    try {
-      await safeDeleteDoc(doc(db, 'users', id), `users/${id}`);
-    } catch (e: any) {
-      console.warn('Firestore user delete deferred:', e);
-    }
     return { success: true };
   };
 
   const resetUsersToDefault = async () => {
     setUsers(INITIAL_USERS);
     safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(INITIAL_USERS));
-    callServerApi('/users', 'POST', { users: INITIAL_USERS });
-    if (firestoreQuotaExceededGlobal) return;
-    try {
-      const snap = await getDocs(collection(db, 'users'));
-      for (const d of snap.docs) {
-        if (firestoreQuotaExceededGlobal) break;
-        await safeDeleteDoc(doc(db, 'users', d.id), `users/${d.id}`);
-      }
-      for (const u of INITIAL_USERS) {
-        if (firestoreQuotaExceededGlobal) break;
-        await safeSetDoc(doc(db, 'users', u.id), u);
-      }
-    } catch (e) {
-      console.warn('Reset to default Firestore sync deferred:', e);
+    const srvRes = await callServerApi('/users', 'POST', { users: INITIAL_USERS });
+    if (srvRes?.db) {
+      applyServerDb(srvRes.db);
     }
   };
 
@@ -2516,14 +1958,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       callServerApi('/users', 'POST', { users: nextUsers });
       return nextUsers;
     });
-
-    if (!firestoreQuotaExceededGlobal && createdList.length > 0) {
-      try {
-        await batchSetDocs(createdList.map((u) => ({ path: 'users', id: u.id, data: u })));
-      } catch (e) {
-        console.warn('Bulk users create Firestore sync deferred:', e);
-      }
-    }
   };
 
   const handleBulkCreate = () => {
@@ -2754,7 +2188,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
-  // Indicator Management Handlers (Tersimpan di server Firestore & persistent server DB)
+  // Indicator Management Handlers (Tersimpan di server aplikasi)
   const addIndicator = async (newInd: Omit<Indicator, 'id'>): Promise<{ success: boolean; error?: string }> => {
     const id = `IND-${Date.now().toString().slice(-6)}`;
     const indObj: Indicator = { ...newInd, id };
@@ -2764,15 +2198,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(next));
 
     try {
-      await callServerApi('/indicators', 'POST', { indicators: next });
+      const srvRes = await callServerApi('/indicators', 'POST', { indicators: next });
+      if (srvRes?.db) applyServerDb(srvRes.db);
     } catch (srvErr) {
       console.warn('Server add indicator error:', srvErr);
-    }
-
-    try {
-      safeSetDoc(doc(db, 'indicators', id), indObj);
-    } catch (e: any) {
-      console.warn('Firestore addIndicator deferred:', e);
     }
 
     return { success: true };
@@ -2785,15 +2214,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(next));
 
     try {
-      await callServerApi('/indicators', 'POST', { indicators: next });
+      const srvRes = await callServerApi('/indicators', 'POST', { indicators: next });
+      if (srvRes?.db) applyServerDb(srvRes.db);
     } catch (srvErr) {
       console.warn('Server updateIndicator error:', srvErr);
-    }
-
-    try {
-      safeSetDoc(doc(db, 'indicators', id), { ...updated, id }, { merge: true });
-    } catch (e: any) {
-      console.warn('Firestore updateIndicator deferred:', e);
     }
 
     return { success: true };
@@ -2812,20 +2236,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(next));
 
     try {
-      await callServerApi('/indicators', 'POST', { indicators: next });
+      const srvRes = await callServerApi('/indicators', 'POST', { indicators: next });
+      if (srvRes?.db) applyServerDb(srvRes.db);
     } catch (srvErr) {
       console.warn('Server updateMultipleIndicators error:', srvErr);
-    }
-
-    if (!firestoreQuotaExceededGlobal && updates.length > 0) {
-      try {
-        await batchSetDocs(
-          updates.map((u) => ({ path: 'indicators', id: u.id, data: u })),
-          true
-        );
-      } catch (e: any) {
-        console.warn('Firestore updateMultipleIndicators deferred:', e);
-      }
     }
 
     return { success: true };
@@ -2836,7 +2250,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     targetIndicatorIds?: string[]
   ): Promise<{ success: boolean; error?: string }> => {
     const isTargeted = Array.isArray(targetIndicatorIds) && targetIndicatorIds.length > 0;
-    
+
     const currentList = indicators && indicators.length > 0 ? indicators : INITIAL_INDICATORS;
     const updatedList: Indicator[] = currentList.map((ind) => {
       if (isTargeted && !targetIndicatorIds.includes(ind.id)) {
@@ -2870,42 +2284,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(updatedList));
 
     try {
-      await callServerApi('/indicators', 'POST', { indicators: updatedList });
+      const srvRes = await callServerApi('/indicators', 'POST', { indicators: updatedList });
+      if (srvRes?.db) applyServerDb(srvRes.db);
     } catch (srvErr) {
       console.warn('Server update indicators error:', srvErr);
-    }
-
-    // Deferred background batch sync to Firestore
-    if (!firestoreQuotaExceededGlobal) {
-      const targetUpdates = updatedList.filter((ind) => !isTargeted || targetIndicatorIds.includes(ind.id));
-      batchSetDocs(
-        targetUpdates.map((ind) => ({
-          path: 'indicators',
-          id: ind.id,
-          data: { pilihanNilai: ind.pilihanNilai },
-        })),
-        true
-      ).catch((e: any) => {
-        console.warn('updateAllIndicatorsNilaiPercentages Firestore deferred:', e);
-      });
     }
 
     return { success: true };
   };
 
   const applyStandardSopWeights = async (): Promise<{ success: boolean; error?: string }> => {
-    // Standar Resmi SOP BPJS Kesehatan:
-    // 1. Salam Pembuka 5%
-    // 2. Menyapa Peserta 5%
-    // 14. Pemilihan Topik Masalah 10%
-    // 15. Analisis 15%
-    // 16. Akurasi Informasi 20%
-    // 17. Edukasi Tambahan 5%
-    // 18. Kesesuaian Tindak Lanjut 10%
-    // 19. Pemilihan Kata Dan Bahasa 10%
-    // 20. Kemampuan Presentasi 10%
-    // 21. Edukasi Rating 5%
-    // 22. Salam Penutup 5%
     const standardMap: Record<string, { nomorSOP: number; bobot: number }> = {
       'salam pembuka': { nomorSOP: 1, bobot: 5 },
       'menyapa peserta': { nomorSOP: 2, bobot: 5 },
@@ -2937,91 +2325,37 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setIndicators(updated);
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(updated));
-    callServerApi('/indicators', 'POST', { indicators: updated });
-
-    if (!firestoreQuotaExceededGlobal) {
-      try {
-        await batchSetDocs(
-          updated.map((ind) => ({
-            path: 'indicators',
-            id: ind.id,
-            data: { bobot: ind.bobot, nomorSOP: ind.nomorSOP },
-          })),
-          true
-        );
-      } catch (e: any) {
-        console.warn('applyStandardSopWeights deferred:', e);
-      }
-    }
+    const srvRes = await callServerApi('/indicators', 'POST', { indicators: updated });
+    if (srvRes?.db) applyServerDb(srvRes.db);
     return { success: true };
   };
 
   const deleteIndicator = async (id: string): Promise<{ success: boolean; error?: string }> => {
     if (!id) return { success: false, error: 'ID indikator tidak valid' };
 
-    const targetInd = indicators.find((i) => i.id === id);
     const next = indicators.filter((ind) => ind.id !== id);
     setIndicators(next);
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(next));
 
     try {
-      await callServerApi('/indicators', 'POST', { indicators: next });
-    } catch (srvErr) {
+      const srvRes = await callServerApi('/indicators', 'POST', { indicators: next });
+      if (srvRes?.db) applyServerDb(srvRes.db);
+      return { success: true };
+    } catch (srvErr: any) {
       console.warn('Server delete indicator error:', srvErr);
-    }
-
-    if (firestoreQuotaExceededGlobal) {
-      return { success: true };
-    }
-
-    try {
-      await safeDeleteDoc(doc(db, 'indicators', toSafeDocId(id)), `indicators/${id}`);
-      const snap = await getDocs(collection(db, 'indicators'));
-      for (const d of snap.docs) {
-        if (firestoreQuotaExceededGlobal) break;
-        const dData = d.data();
-        if (d.id === id || dData.id === id || (targetInd && dData.nama === targetInd.nama)) {
-          await safeDeleteDoc(d.ref, `indicators/${d.id}`);
-        }
-      }
-      return { success: true };
-    } catch (e: any) {
-      console.warn('Firestore deleteIndicator error:', e);
-      return { success: false, error: e?.message || 'Gagal menghapus indikator di server' };
+      return { success: false, error: srvErr?.message || 'Gagal menghapus indikator di server' };
     }
   };
 
   const resetIndicators = async (): Promise<{ success: boolean; error?: string }> => {
     setIndicators(INITIAL_INDICATORS);
     safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(INITIAL_INDICATORS));
-    callServerApi('/reset-indicators', 'POST', {});
-    if (firestoreQuotaExceededGlobal) {
-      return { success: true };
-    }
-    try {
-      const snap = await getDocs(collection(db, 'indicators'));
-      const batch = writeBatch(db);
-      for (const d of snap.docs) {
-        batch.delete(d.ref);
-      }
-      for (const ind of INITIAL_INDICATORS) {
-        const ref = doc(db, 'indicators', ind.id);
-        batch.set(ref, cleanFirestoreData(ind));
-      }
-      await runFirestoreWriteWithTimeout(batch.commit(), 8000);
-      return { success: true };
-    } catch (e: any) {
-      if (isQuotaError(e)) {
-        notifyQuotaExceeded(true);
-        return { success: true };
-      }
-      console.warn('Reset indicators Firestore deferred:', e);
-      await batchSetDocs(INITIAL_INDICATORS.map((ind) => ({ path: 'indicators', id: ind.id, data: ind })));
-      return { success: true };
-    }
+    const srvRes = await callServerApi('/reset-indicators', 'POST', {});
+    if (srvRes?.db) applyServerDb(srvRes.db);
+    return { success: true };
   };
 
-  // Google Sheet & CSV/Excel Sync Handlers
+  // Google Sheet & CSV/Excel Sync Handlers (Server-Only Persistence)
   const syncGoogleSheet = async (
     customUrl?: string,
     mode: 'use_data' | 'append_data' = 'use_data',
@@ -3048,7 +2382,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         );
       }
 
-      onProgress?.(80, `Memproses ${parsed.data.length} tiket & menyiapkan penyimpanan Firebase...`);
+      onProgress?.(80, `Memproses ${parsed.data.length} tiket & menyiapkan penyimpanan server...`);
 
       // 1. Authoritative Merge & Local State Update
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, mode);
@@ -3060,8 +2394,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const now = formatJakartaTime(new Date());
       const syncRevision = Date.now();
       safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      lastFirebaseRevisionRef.current = syncRevision;
-      hasFirebaseTicketsHydratedRef.current = true;
+      lastServerRevisionRef.current = syncRevision;
 
       const newConfig: GoogleSheetConfig = {
         ...latestSheetConfigRef.current,
@@ -3087,48 +2420,40 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-      // 2. Save to Firebase Firestore FIRST (chunk-safe for unlimited rows)
-      onProgress?.(90, 'Menyimpan data tiket ke database...');
-      const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
-      const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
-
-      const savedViaLocalFallback =
-        Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
-
-      if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
-        const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
-        setIsFirebaseConnected(false);
-        setFirebaseError(fbErr);
-        throw new Error(`Data berhasil diambil dari Google Sheet (${merged.totalCount} baris), namun gagal tersimpan ke Firebase: ${fbErr}`);
-      }
-
-      if (!savedViaLocalFallback) {
-        setIsFirebaseConnected(true);
-        setFirebaseError(null);
-      }
-
-      // 3. Mirror full state to local Express server DB (essential for local/multi-device fallback & SSE)
-      onProgress?.(96, 'Menyelaraskan status sinkronisasi lintas perangkat...');
-      await callServerApi('/sync-state', 'POST', {
-        state: {
-          tickets: merged.nextTickets,
-          sheetConfig: newConfig,
+      // 2. Persist directly to Express application server DB
+      onProgress?.(92, 'Menyimpan data tiket ke server aplikasi...');
+      const srvRes = await callServerApi(
+        '/sync-state',
+        'POST',
+        {
+          state: {
+            tickets: merged.nextTickets,
+            sheetConfig: newConfig,
+          },
         },
-      });
+        30000
+      );
+
+      if (!srvRes || !srvRes.success) {
+        throw new Error(
+          `Data berhasil diambil dari Google Sheet (${merged.totalCount} baris), namun gagal tersimpan ke server aplikasi.`
+        );
+      }
+
+      if (srvRes.db) {
+        applyServerDb(srvRes.db);
+      }
 
       onProgress?.(
         100,
-        savedViaLocalFallback
-          ? `Sinkronisasi selesai (${merged.totalCount} tiket tersimpan di penyimpanan lokal & server karena kuota Firebase tercapai).`
-          : `Sinkronisasi selesai! ${merged.totalCount} data tersimpan di database Firebase dan langsung dapat diakses perangkat serta IP lain.`
+        `Sinkronisasi selesai! ${merged.totalCount} data tersimpan di server aplikasi dan langsung dapat diakses perangkat lain.`
       );
       return {
         success: true,
-        message: savedViaLocalFallback
-          ? `Sinkronisasi berhasil (${merged.totalCount} tiket, ${merged.addedCount} tiket baru). Tersimpan aman di Mode Lokal & Server karena kuota harian tulis Firebase tercapai.`
-          : mode === 'use_data'
-          ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket tersimpan di database Firebase (${merged.addedCount} pembaruan) dan langsung dapat diakses oleh perangkat serta IP lain.`
-          : `Penambahan data berhasil. ${merged.addedCount} tiket baru tersimpan di database Firebase (total ${merged.totalCount} tiket) dan siap diakses lintas perangkat.`,
+        message:
+          mode === 'use_data'
+            ? `Sinkronisasi berhasil. ${merged.totalCount} data tiket tersimpan di server aplikasi (${merged.addedCount} pembaruan) dan langsung dapat diakses oleh semua pengguna.`
+            : `Penambahan data berhasil. ${merged.addedCount} tiket baru tersimpan di server aplikasi (total ${merged.totalCount} tiket) dan siap diakses lintas perangkat.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -3154,7 +2479,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         throw new Error('Tidak ditemukan data baris tiket yang valid dalam berkas Excel ini.');
       }
 
-      onProgress?.(82, `Memproses ${parsed.data.length} tiket & menyiapkan penyimpanan Firebase...`);
+      onProgress?.(82, `Memproses ${parsed.data.length} tiket & menyiapkan penyimpanan server...`);
 
       // 1. Authoritative Merge & Local State Update
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, 'use_data');
@@ -3166,8 +2491,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const now = formatJakartaTime(new Date());
       const syncRevision = Date.now();
       safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      lastFirebaseRevisionRef.current = syncRevision;
-      hasFirebaseTicketsHydratedRef.current = true;
+      lastServerRevisionRef.current = syncRevision;
 
       const newConfig: GoogleSheetConfig = {
         ...latestSheetConfigRef.current,
@@ -3193,46 +2517,35 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-      // 2. Save to Firebase Firestore FIRST (chunk-safe)
-      onProgress?.(92, 'Menyimpan data tiket ke database...');
-      const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
-      const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
-
-      const savedViaLocalFallback =
-        Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
-
-      if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
-        const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
-        setIsFirebaseConnected(false);
-        setFirebaseError(fbErr);
-        throw new Error(`Data berhasil dibaca dari Excel (${merged.totalCount} baris), namun gagal tersimpan ke Firebase: ${fbErr}`);
-      }
-
-      if (!savedViaLocalFallback) {
-        setIsFirebaseConnected(true);
-        setFirebaseError(null);
-      }
-
-      // 3. Mirror full state to local server DB if available
-      await callServerApi('/sync-state', 'POST', {
-        state: {
-          tickets: merged.nextTickets,
-          sheetConfig: newConfig,
+      // 2. Persist directly to Express application server DB
+      onProgress?.(92, 'Menyimpan data tiket ke server aplikasi...');
+      const srvRes = await callServerApi(
+        '/sync-state',
+        'POST',
+        {
+          state: {
+            tickets: merged.nextTickets,
+            sheetConfig: newConfig,
+          },
         },
-      });
-
-      onProgress?.(
-        100,
-        savedViaLocalFallback
-          ? `Impor selesai! ${merged.totalCount} data tersimpan di Mode Lokal & Server.`
-          : `Impor selesai! ${merged.totalCount} data tersimpan di database Firebase.`
+        30000
       );
+
+      if (!srvRes || !srvRes.success) {
+        throw new Error(
+          `Data berhasil dibaca dari Excel (${merged.totalCount} baris), namun gagal tersimpan ke server aplikasi.`
+        );
+      }
+
+      if (srvRes.db) {
+        applyServerDb(srvRes.db);
+      }
+
+      onProgress?.(100, `Impor selesai! ${merged.totalCount} data tersimpan di server aplikasi.`);
 
       return {
         success: true,
-        message: savedViaLocalFallback
-          ? `Impor Excel berhasil (${merged.addedCount} data baru) dan tersimpan di Mode Lokal & Server karena kuota harian Firebase tercapai.`
-          : `Impor Excel berhasil (${merged.addedCount} data baru) dan otomatis tersimpan ke database Firebase agar dapat diakses dari IP/perangkat lain.`,
+        message: `Impor Excel berhasil (${merged.addedCount} data baru) dan otomatis tersimpan ke server aplikasi agar dapat diakses dari perangkat lain.`,
         count: merged.totalCount,
       };
     } catch (err: any) {
@@ -3266,8 +2579,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const now = formatJakartaTime(new Date());
     const syncRevision = Date.now();
     safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-    lastFirebaseRevisionRef.current = syncRevision;
-    hasFirebaseTicketsHydratedRef.current = true;
+    lastServerRevisionRef.current = syncRevision;
 
     const newConfig: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
@@ -3293,104 +2605,78 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setFilters((prev) => ({ ...prev, periode: 'all' }));
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-    onProgress?.(88, 'Menyimpan dataset ke database...');
-    const firebaseTicketRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
-    const firebaseCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
+    onProgress?.(88, 'Menyimpan dataset ke server aplikasi...');
+    const srvRes = await callServerApi(
+      '/sync-state',
+      'POST',
+      {
+        state: {
+          tickets: merged.nextTickets,
+          sheetConfig: newConfig,
+        },
+      },
+      30000
+    );
 
-    const savedViaLocalFallback =
-      Boolean(firebaseTicketRes.quotaExceeded || firebaseCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
-
-    if ((!firebaseTicketRes.success || !firebaseCfgRes.success) && !savedViaLocalFallback) {
-      const fbErr = firebaseTicketRes.error || firebaseCfgRes.error || 'Gagal menyimpan ke database Firebase Firestore.';
-      setIsFirebaseConnected(false);
-      setFirebaseError(fbErr);
+    if (!srvRes || !srvRes.success) {
       return {
         success: false,
-        message: `Dataset contoh gagal disimpan ke database Firebase: ${fbErr}`,
+        message: 'Dataset contoh gagal disimpan ke server aplikasi.',
         count: 0,
       };
     }
 
-    if (!savedViaLocalFallback) {
-      setIsFirebaseConnected(true);
-      setFirebaseError(null);
+    if (srvRes.db) {
+      applyServerDb(srvRes.db);
     }
-
-    await callServerApi('/sync-state', 'POST', {
-      state: {
-        tickets: merged.nextTickets,
-        sheetConfig: newConfig,
-      },
-    });
 
     onProgress?.(
       100,
-      savedViaLocalFallback
-        ? `Dataset sampel berhasil dimuat (${merged.totalCount} tiket aktif di Mode Lokal & Server).`
-        : `Dataset sampel berhasil dimuat dan disimpan ke database Firebase (${merged.totalCount} tiket aktif).`
+      `Dataset sampel berhasil dimuat dan disimpan ke server aplikasi (${merged.totalCount} tiket aktif).`
     );
 
     return {
       success: true,
-      message: savedViaLocalFallback
-        ? `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) di Mode Lokal & Server.`
-        : `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) ke database Firebase untuk akses lintas perangkat.`,
+      message: `Berhasil memuat dataset simulasi resmi BPJS (${merged.totalCount} tiket aktif) ke server aplikasi untuk akses lintas perangkat.`,
       count: merged.totalCount,
     };
   };
 
   const clearSyncedData = async (
-    scope: 'unsampled_only' | 'all_synced' = 'all_synced'
+    _scope: 'unsampled_only' | 'all_synced' = 'unsampled_only'
   ): Promise<{ success: boolean; deletedCount: number; remainingCount: number; message: string }> => {
     try {
       const previousCount = tickets.length;
-      let nextTickets: Ticket[] = [];
-
-      if (scope === 'unsampled_only') {
-        const evalTicketSet = new Set(
-          evaluations.map((e) => String(e.nomorTiket || '').trim()).filter(Boolean)
-        );
-        nextTickets = tickets.filter(
-          (t) => Boolean(t.sampled) || evalTicketSet.has(String(t.nomorTiket || '').trim())
-        );
-      }
+      const evalTicketSet = new Set(
+        evaluations.map((e) => String(e.nomorTiket || '').trim().toLowerCase()).filter(Boolean)
+      );
+      const nextTickets = tickets.filter((t) => {
+        const key = String(t.nomorTiket || '').trim().toLowerCase();
+        return Boolean(t.sampled) || (key !== '' && evalTicketSet.has(key));
+      });
 
       const deletedCount = Math.max(0, previousCount - nextTickets.length);
       const syncRevision = Date.now();
-      const now = formatJakartaTime(new Date());
       safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      lastFirebaseRevisionRef.current = syncRevision;
-      hasFirebaseTicketsHydratedRef.current = true;
+      lastServerRevisionRef.current = syncRevision;
 
-      let nextConfig: GoogleSheetConfig;
-      if (nextTickets.length === 0) {
-        nextConfig = {
-          url: null,
-          autoSync: false,
-          totalSyncedRows: 0,
-          totalEvaluations: latestEvaluationsRef.current.length,
-          totalCalibrations: latestCalibrationsRef.current.length,
-          status: 'cleared',
-          syncRevision,
-          syncedBy: currentUser?.name || currentUser?.username || 'QA',
-        };
-      } else {
-        const dates = nextTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
-        const minDate = dates[0] || '';
-        const maxDate = dates[dates.length - 1] || '';
-        const computedDateRange =
-          minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
-        nextConfig = {
-          ...sheetConfig,
-          totalSyncedRows: nextTickets.length,
-          totalEvaluations: latestEvaluationsRef.current.length,
-          totalCalibrations: latestCalibrationsRef.current.length,
-          dateRange: computedDateRange,
-          status: 'cleared',
-          syncRevision,
-          syncedBy: currentUser?.name || currentUser?.username || 'QA',
-        };
-      }
+      const dates = nextTickets.map((t) => t.tanggalTiket).filter(Boolean).sort();
+      const minDate = dates[0] || '';
+      const maxDate = dates[dates.length - 1] || '';
+      const computedDateRange =
+        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
+
+      const nextConfig: GoogleSheetConfig = {
+        url: null,
+        autoSync: false,
+        totalSyncedRows: nextTickets.length,
+        totalEvaluations: latestEvaluationsRef.current.length,
+        totalCalibrations: latestCalibrationsRef.current.length,
+        ...(computedDateRange ? { dateRange: computedDateRange } : {}),
+        status: 'cleared',
+        syncRevision,
+        syncedBy: currentUser?.name || currentUser?.username || 'QA',
+      };
 
       latestTicketsRef.current = nextTickets;
       setTickets(nextTickets);
@@ -3399,50 +2685,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSheetConfig(nextConfig);
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(nextConfig));
 
-      // Sinkronkan pembaruan penghapusan ke database Firebase Firestore (atau fallback lokal/server saat kuota habis)
-      const fbTicketRes = await saveTicketsToFirestore(nextTickets, now, syncRevision);
-      const fbCfgRes = await safeSetDoc(doc(db, 'config', 'sheetConfig'), nextConfig);
-      const savedViaLocalFallback =
-        Boolean(fbTicketRes.quotaExceeded || fbCfgRes.quotaExceeded || firestoreQuotaExceededGlobal);
-
-      if ((!fbTicketRes.success || !fbCfgRes.success) && !savedViaLocalFallback) {
-        const fbErr = fbTicketRes.error || fbCfgRes.error || 'Gagal memperbarui penghapusan di Firebase Firestore.';
-        setIsFirebaseConnected(false);
-        setFirebaseError(fbErr);
-        return {
-          success: false,
-          deletedCount: 0,
-          remainingCount: nextTickets.length,
-          message: `Gagal menghapus data di database Firebase: ${fbErr}`,
-        };
-      }
-
-      if (!savedViaLocalFallback) {
-        setIsFirebaseConnected(true);
-        setFirebaseError(null);
-      }
-
       let serverMessage: string | undefined;
       try {
-        const serverRes = await callServerApi('/clear-synced-tickets', 'POST', { scope });
+        const serverRes = await callServerApi('/clear-synced-tickets', 'POST', { scope: 'unsampled_only' });
         if (serverRes && serverRes.success && serverRes.db) {
           serverMessage = serverRes.message;
+          applyServerDb(serverRes.db);
+        } else {
+          const syncRes = await callServerApi('/sync-state', 'POST', {
+            state: {
+              tickets: nextTickets,
+              sheetConfig: nextConfig,
+            },
+          });
+          if (syncRes?.db) {
+            applyServerDb(syncRes.db);
+          }
         }
-        await callServerApi('/sync-state', 'POST', {
-          state: {
-            tickets: nextTickets,
-            sheetConfig: nextConfig,
-          },
-        });
       } catch (srvErr) {
-        console.warn('Server clear-synced notice (offline/Netlify mode):', srvErr);
+        console.warn('Server clear-synced error:', srvErr);
       }
 
       const baseMessage =
         serverMessage ||
         (nextTickets.length === 0
-          ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi dan mereset status sinkron di server Firebase.`
-          : `Berhasil menghapus ${deletedCount} tiket yang belum disampling (${nextTickets.length} tiket yang sudah disampling tetap dipertahankan).`);
+          ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi dan mereset status sinkron di server aplikasi.`
+          : `Tautan spreadsheet & ${deletedCount} tiket yang belum disampling berhasil dihapus (${nextTickets.length} data yang sudah disampling tetap dipertahankan).`);
 
       return {
         success: true,
@@ -3474,26 +2742,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // 1. Authoritative Merge & Local State Update
       const merged = mergeTicketsList(tickets, parsed.data, evaluations, 'append_data');
-      const now = formatJakartaTime(new Date());
       const syncRevision = Date.now();
       safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-      lastFirebaseRevisionRef.current = syncRevision;
-      hasFirebaseTicketsHydratedRef.current = true;
+      lastServerRevisionRef.current = syncRevision;
 
       latestTicketsRef.current = merged.nextTickets;
       setTickets(merged.nextTickets);
       safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(merged.nextTickets));
 
-      // 2. Sync to Firebase Firestore (chunk-safe) & Backend Server
-      const fbRes = await saveTicketsToFirestore(merged.nextTickets, now, syncRevision);
-      const savedViaLocalFallback = Boolean(fbRes.quotaExceeded || firestoreQuotaExceededGlobal);
-      if (!fbRes.success && !savedViaLocalFallback) {
-        return { success: false, count: 0, error: fbRes.error || 'Gagal menyimpan CSV ke Firebase Firestore.' };
+      // 2. Persist directly to Express application server DB
+      const srvRes = await callServerApi(
+        '/sync-state',
+        'POST',
+        {
+          state: { tickets: merged.nextTickets },
+        },
+        30000
+      );
+      if (!srvRes || !srvRes.success) {
+        return { success: false, count: 0, error: 'Gagal menyimpan data CSV ke server aplikasi.' };
       }
-
-      await callServerApi('/sync-state', 'POST', {
-        state: { tickets: merged.nextTickets },
-      });
+      if (srvRes.db) {
+        applyServerDb(srvRes.db);
+      }
 
       onProgress?.(100, `Berhasil mengimpor ${merged.addedCount} tiket baru (Total: ${merged.totalCount} tiket).`);
       return { success: true, count: merged.totalCount };
@@ -3658,27 +2929,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
-    lastFirebaseRevisionRef.current = evalSyncRev;
-
-    if (firestoreQuotaExceededGlobal) {
-      recordLocalEvalUpsert(newEvaluation);
-    }
+    lastServerRevisionRef.current = evalSyncRev;
 
     callServerApi('/evaluation', 'POST', { evaluation: newEvaluation }).then((srvRes) => {
-      if (!srvRes) {
+      if (srvRes && srvRes.success && srvRes.db) {
+        applyServerDb(srvRes.db);
+      } else if (!srvRes || !srvRes.success) {
         recordLocalEvalUpsert(newEvaluation);
       }
     });
-
-    // Write only the single evaluation document (skip rewriting sheetConfig & ticket_chunks to save write units)
-    if (!firestoreQuotaExceededGlobal) {
-      safeSetDoc(doc(db, 'evaluations', toSafeDocId(newEvaluation.id)), newEvaluation).then((res) => {
-        if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalEvalUpsert(newEvaluation);
-          callServerApi('/merge-local', 'POST', { evaluations: [newEvaluation] });
-        }
-      });
-    }
 
     return newEvaluation;
   };
@@ -3721,46 +2980,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
       latestSheetConfigRef.current = updatedCfg;
       setSheetConfig(updatedCfg);
-      lastFirebaseRevisionRef.current = deleteRev;
+      lastServerRevisionRef.current = deleteRev;
 
       // Persist to server backend database & broadcast
       try {
         const serverRes = await callServerApi('/delete-evaluations', 'POST', { period });
         if (serverRes && serverRes.success && serverRes.db) {
           applyServerDb(serverRes.db);
+        } else {
+          toDelete.forEach((ev) => recordLocalEvalDelete(ev.id));
         }
       } catch (srvErr) {
-        console.warn('Server delete evaluations error:', srvErr);
-      }
-
-      // Sync deletion to Firebase Firestore without rewriting full ticket_chunks
-      if (firestoreQuotaExceededGlobal) {
         toDelete.forEach((ev) => recordLocalEvalDelete(ev.id));
-        await callServerApi('/merge-local', 'POST', {
-          deletedEvaluationIds: toDelete.map((ev) => ev.id),
-        });
-      } else {
-        try {
-          const deleteIdsArr = toDelete.map((ev) => toSafeDocId(ev.id));
-          for (let i = 0; i < deleteIdsArr.length; i += 300) {
-            if (firestoreQuotaExceededGlobal) break;
-            const chunk = deleteIdsArr.slice(i, i + 300);
-            const delBatch = writeBatch(db);
-            chunk.forEach((docId) => delBatch.delete(doc(db, 'evaluations', docId)));
-            await runFirestoreWriteWithTimeout(delBatch.commit(), 8000);
-          }
-          if (firestoreQuotaExceededGlobal) {
-            toDelete.forEach((ev) => recordLocalEvalDelete(ev.id));
-          } else {
-            await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
-          }
-        } catch (fsErr: any) {
-          if (isQuotaError(fsErr)) {
-            notifyQuotaExceeded(true);
-            toDelete.forEach((ev) => recordLocalEvalDelete(ev.id));
-          }
-          console.warn('Firestore delete evaluations error:', fsErr);
-        }
+        console.warn('Server delete evaluations error:', srvErr);
       }
 
       return {
@@ -3866,29 +3098,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       latestSheetConfigRef.current = updatedCfg;
       setSheetConfig(updatedCfg);
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
-      lastFirebaseRevisionRef.current = resetRev;
+      lastServerRevisionRef.current = resetRev;
 
-      // Rule 4: Persist & broadcast across all users (Server DB + SSE + Firebase Firestore)
-      if (firestoreQuotaExceededGlobal) {
-        recordLocalEvalDelete(target.id);
-      }
-
+      // Rule 4: Persist & broadcast across all users via Express Server DB + SSE
       try {
-        await callServerApi('/reset-evaluation', 'POST', { evaluationId: target.id });
-      } catch (srvErr) {
-        console.warn('Server reset evaluation error:', srvErr);
-      }
-
-      try {
-        const delRes = await safeDeleteDoc(doc(db, 'evaluations', toSafeDocId(target.id)), `evaluations/${target.id}`);
-        if (delRes.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalEvalDelete(target.id);
-          await callServerApi('/merge-local', 'POST', { deletedEvaluationIds: [target.id] });
+        const srvRes = await callServerApi('/reset-evaluation', 'POST', { evaluationId: target.id });
+        if (srvRes && srvRes.success && srvRes.db) {
+          applyServerDb(srvRes.db);
         } else {
-          await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
+          recordLocalEvalDelete(target.id);
         }
-      } catch (fsErr) {
-        console.warn('Firestore reset evaluation error:', fsErr);
+      } catch (srvErr) {
+        recordLocalEvalDelete(target.id);
+        console.warn('Server reset evaluation error:', srvErr);
       }
 
       return {
@@ -3924,10 +3146,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       if (ticketRes.changed || ticketRes.removedCount > 0) {
-        const now = formatJakartaTime(new Date());
         const dedupeRev = Date.now();
         safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(dedupeRev));
-        lastFirebaseRevisionRef.current = dedupeRev;
+        lastServerRevisionRef.current = dedupeRev;
 
         const updatedCfg: GoogleSheetConfig = {
           ...latestSheetConfigRef.current,
@@ -3946,24 +3167,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         try {
           await callServerApi('/deduplicate-tickets', 'POST', {});
-          await callServerApi('/sync-state', 'POST', {
+          const syncRes = await callServerApi('/sync-state', 'POST', {
             state: {
               tickets: ticketRes.tickets,
               evaluations: latestEvaluationsRef.current,
               sheetConfig: updatedCfg,
             },
           });
+          if (syncRes?.db) applyServerDb(syncRes.db);
         } catch (srvErr) {
           console.warn('Server deduplicate tickets sync warning:', srvErr);
-        }
-
-        if (!firestoreQuotaExceededGlobal) {
-          try {
-            await saveTicketsToFirestore(ticketRes.tickets, now, dedupeRev);
-            await safeSetDoc(doc(db, 'config', 'sheetConfig'), updatedCfg);
-          } catch (fsErr) {
-            console.warn('Firestore deduplicate tickets deferred:', fsErr);
-          }
         }
       } else {
         try {
@@ -5125,61 +4338,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
-      onProgress?.(97, 'Menyimpan ke database cloud...');
-
-      // 3. Persist to Firestore with bounded timeout; avoid rewriting ticket chunks unless new ticket rows were added
-      let firestoreSaved = false;
-      if (!firestoreQuotaExceededGlobal) {
-        try {
-          const existingTicketKeySet = new Set(
-            baseTickets.map((t) => normalizeTicketNumberKey(t.nomorTiket)).filter(Boolean)
-          );
-          const hasUnseenTickets = newTickets.some((t) => {
-            const k = normalizeTicketNumberKey(t.nomorTiket);
-            return k && !existingTicketKeySet.has(k);
-          });
-
-          const firestoreWork = (async () => {
-            if (usersToPersistFirestore.length > 0 && !firestoreQuotaExceededGlobal) {
-              const uRes = await batchSetDocs(
-                usersToPersistFirestore.map((u) => ({ path: 'users', id: u.id, data: u }))
-              );
-              if (uRes.quotaExceeded) return false;
-            }
-            if (newEvaluations.length > 0 && !firestoreQuotaExceededGlobal) {
-              const eRes = await batchSetDocs(
-                newEvaluations.map((ev) => ({ path: 'evaluations', id: ev.id, data: ev }))
-              );
-              if (eRes.quotaExceeded) return false;
-            }
-            if (hasUnseenTickets && !firestoreQuotaExceededGlobal) {
-              const tRes = await saveTicketsToFirestore(allUpdatedTickets, now, syncRevision);
-              if (tRes.quotaExceeded) return false;
-            }
-            if (!firestoreQuotaExceededGlobal) {
-              await safeSetDoc(doc(db, 'config', 'sheetConfig'), newConfig);
-            }
-            return !firestoreQuotaExceededGlobal;
-          })();
-
-          const timeoutRes = await Promise.race([
-            firestoreWork.then((ok) => (ok ? 'ok' : 'quota')),
-            new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8000)),
-          ]);
-          if (timeoutRes === 'timeout') {
-            notifyQuotaExceeded(true);
-          }
-          firestoreSaved = timeoutRes === 'ok';
-          if (firestoreSaved) {
-            lastFirebaseConfigRevRef.current = syncRevision;
-            clearLocalEvalUpsertsBatch(newEvaluations.map((ev) => ev.id));
-          }
-        } catch (fsErr: any) {
-          if (isQuotaError(fsErr)) {
-            notifyQuotaExceeded(true);
-          }
-          console.warn('Firestore sync deferred during Excel import:', fsErr);
-        }
+      if (serverSaved) {
+        clearLocalEvalUpsertsBatch(newEvaluations.map((ev) => ev.id));
       }
 
       const rebuttableCount = newEvaluations.filter(
@@ -5192,13 +4352,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         totalSkippedDup > 0
           ? ` ${totalSkippedDup} baris dengan nomor tiket yang sudah ada dilewati agar tidak terduplikasi.`
           : '';
-      const storageSuffix = firestoreSaved && serverSaved
-        ? 'Data tersimpan di server aplikasi & Firebase (data sampling tanggal sebelumnya tetap aman).'
-        : serverSaved
-          ? 'Data tersimpan aman di server aplikasi & penyimpanan lokal (data sampling tanggal sebelumnya tetap dipertahankan).'
-          : firestoreSaved
-            ? 'Data tersimpan di Firebase (sinkronisasi server lokal tertunda).'
-            : 'Data tersimpan di penyimpanan lokal browser; server aplikasi sedang tidak merespons sehingga belum tercatat di database server.';
+      const storageSuffix = serverSaved
+        ? 'Data tersimpan aman di server aplikasi (data sampling tanggal sebelumnya tetap dipertahankan).'
+        : 'Data tersimpan sementara di penyimpanan lokal browser karena server aplikasi sedang tidak merespons.';
 
       return {
         success: true,
@@ -5239,7 +4395,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
     setEvaluations(nextEvals);
     const evalSyncRev = Date.now();
-    lastFirebaseRevisionRef.current = evalSyncRev;
+    lastServerRevisionRef.current = evalSyncRev;
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
       syncRevision: evalSyncRev,
@@ -5247,22 +4403,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
-    if (firestoreQuotaExceededGlobal) {
-      recordLocalEvalUpsert(updatedTarget);
-    }
     callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
       (srvRes) => {
-        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+        if (srvRes && srvRes.success && srvRes.db) {
+          applyServerDb(srvRes.db);
+        } else if (!srvRes || !srvRes.success) {
+          recordLocalEvalUpsert(updatedTarget);
+        }
       }
     );
-    if (!firestoreQuotaExceededGlobal) {
-      safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
-        if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalEvalUpsert(updatedTarget);
-          callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
-        }
-      });
-    }
   };
 
   // Petugas Action: Submit Rebuttal
@@ -5291,7 +4440,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
     setEvaluations(nextEvals);
     const evalSyncRev = Date.now();
-    lastFirebaseRevisionRef.current = evalSyncRev;
+    lastServerRevisionRef.current = evalSyncRev;
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
       syncRevision: evalSyncRev,
@@ -5299,22 +4448,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
-    if (firestoreQuotaExceededGlobal) {
-      recordLocalEvalUpsert(updatedTarget);
-    }
     callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
       (srvRes) => {
-        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+        if (srvRes && srvRes.success && srvRes.db) {
+          applyServerDb(srvRes.db);
+        } else if (!srvRes || !srvRes.success) {
+          recordLocalEvalUpsert(updatedTarget);
+        }
       }
     );
-    if (!firestoreQuotaExceededGlobal) {
-      safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
-        if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalEvalUpsert(updatedTarget);
-          callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
-        }
-      });
-    }
   };
 
   // QA Action: Final Decision
@@ -5345,7 +4487,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(nextEvals));
     setEvaluations(nextEvals);
     const evalSyncRev = Date.now();
-    lastFirebaseRevisionRef.current = evalSyncRev;
+    lastServerRevisionRef.current = evalSyncRev;
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
       syncRevision: evalSyncRev,
@@ -5353,22 +4495,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     latestSheetConfigRef.current = updatedCfg;
     setSheetConfig(updatedCfg);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
-    if (firestoreQuotaExceededGlobal) {
-      recordLocalEvalUpsert(updatedTarget);
-    }
     callServerApi('/update-evaluation', 'POST', { evaluationId: updatedTarget.id, updates: updatedTarget }).then(
       (srvRes) => {
-        if (!srvRes) recordLocalEvalUpsert(updatedTarget);
+        if (srvRes && srvRes.success && srvRes.db) {
+          applyServerDb(srvRes.db);
+        } else if (!srvRes || !srvRes.success) {
+          recordLocalEvalUpsert(updatedTarget);
+        }
       }
     );
-    if (!firestoreQuotaExceededGlobal) {
-      safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedTarget.id)), updatedTarget).then((res) => {
-        if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalEvalUpsert(updatedTarget);
-          callServerApi('/merge-local', 'POST', { evaluations: [updatedTarget] });
-        }
-      });
-    }
   };
 
   // CALIBRATION MODULE HANDLERS (Admin & Pusat)
@@ -5460,7 +4595,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(nextCals));
 
     const calSyncRev = Date.now();
-    lastFirebaseRevisionRef.current = calSyncRev;
+    lastServerRevisionRef.current = calSyncRev;
     const updatedCfg: GoogleSheetConfig = {
       ...latestSheetConfigRef.current,
       totalSyncedRows: latestTicketsRef.current.length,
@@ -5472,38 +4607,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setSheetConfig(updatedCfg);
     safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(updatedCfg));
 
-    if (firestoreQuotaExceededGlobal) {
-      recordLocalCalUpsert(newCalibration);
-      recordLocalEvalUpsert(updatedEval);
-    }
     callServerApi('/calibration', 'POST', { calibration: newCalibration }).then((srvRes) => {
-      if (!srvRes) {
+      if (srvRes && srvRes.success && srvRes.db) {
+        applyServerDb(srvRes.db);
+      } else if (!srvRes || !srvRes.success) {
         recordLocalCalUpsert(newCalibration);
         recordLocalEvalUpsert(updatedEval);
       }
     });
-    if (!firestoreQuotaExceededGlobal) {
-      safeSetDoc(doc(db, 'calibrations', toSafeDocId(newCalibration.id)), newCalibration).then(async (res) => {
-        if (res.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalCalUpsert(newCalibration);
-          recordLocalEvalUpsert(updatedEval);
-          callServerApi('/merge-local', 'POST', {
-            calibrations: [newCalibration],
-            evaluations: [updatedEval],
-          });
-          return;
-        }
-        const evalRes = await safeSetDoc(doc(db, 'evaluations', toSafeDocId(updatedEval.id)), updatedEval);
-        if (evalRes.quotaExceeded || firestoreQuotaExceededGlobal) {
-          recordLocalCalUpsert(newCalibration);
-          recordLocalEvalUpsert(updatedEval);
-          callServerApi('/merge-local', 'POST', {
-            calibrations: [newCalibration],
-            evaluations: [updatedEval],
-          });
-        }
-      });
-    }
 
     return newCalibration;
   };
@@ -5675,15 +4786,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.removeItem(LOCAL_EVAL_DELETES_KEY);
     safeStorage.removeItem(LOCAL_CAL_UPSERTS_KEY);
     safeStorage.setItem(STORAGE_KEYS.SYNC_REV, String(syncRevision));
-    lastFirebaseRevisionRef.current = syncRevision;
-    hasFirebaseTicketsHydratedRef.current = true;
-    if (!firestoreQuotaExceededGlobal) {
-      saveTicketsToFirestore([], formatJakartaTime(new Date()), syncRevision).then((res) => {
-        if (!res.quotaExceeded && !firestoreQuotaExceededGlobal) {
-          safeSetDoc(doc(db, 'config', 'sheetConfig'), clearedConfig);
-        }
-      });
-    }
+    lastServerRevisionRef.current = syncRevision;
     callServerApi('/sync-state', 'POST', {
       state: { tickets: [], evaluations: [], calibrations: [], sheetConfig: clearedConfig },
     });

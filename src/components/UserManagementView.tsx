@@ -932,7 +932,7 @@ export const UserManagementView: React.FC = () => {
 
             <div className="p-6 space-y-4">
               <p className="text-xs text-slate-700 leading-relaxed">
-                Apakah Anda yakin ingin menghapus akun pengguna berikut dari sistem dan server Firestore?
+                Apakah Anda yakin ingin menghapus akun pengguna berikut dari sistem dan server aplikasi?
               </p>
 
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs">
@@ -1068,7 +1068,7 @@ export const UserManagementView: React.FC = () => {
 
             <div className="p-6 space-y-4 text-xs text-slate-700">
               <p className="leading-relaxed">
-                Muat ulang seluruh <strong>92 pengguna</strong> dari data master file sampling? Akun default akan dipulihkan dan disinkronkan ke server Firestore.
+                Muat ulang seluruh <strong>92 pengguna</strong> dari data master file sampling? Akun default akan dipulihkan dan disinkronkan ke server aplikasi.
               </p>
 
               <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">

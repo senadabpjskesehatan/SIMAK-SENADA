@@ -60,7 +60,6 @@ export const GoogleSheetSyncView: React.FC = () => {
 
   // Delete sync modal states
   const [showDeleteSyncModal, setShowDeleteSyncModal] = useState(false);
-  const [deleteSyncScope, setDeleteSyncScope] = useState<'unsampled_only' | 'all_synced'>('all_synced');
   const [isDeletingSync, setIsDeletingSync] = useState(false);
 
   // Sync / Loading Progress states
@@ -249,20 +248,18 @@ export const GoogleSheetSyncView: React.FC = () => {
   };
 
   const hasSyncedData =
-    tickets.length > 0 ||
+    tickets.some((t) => !t.sampled) ||
     Boolean(sheetConfig.lastSyncedAt) ||
     Boolean(sheetConfig.url);
 
   const handleOpenDeleteSyncModal = () => {
-    setDeleteSyncScope(statistics.sampledCount > 0 ? 'unsampled_only' : 'all_synced');
     setShowDeleteSyncModal(true);
   };
 
   const handleConfirmDeleteSync = async () => {
     setIsDeletingSync(true);
     try {
-      const effectiveScope = statistics.sampledCount > 0 ? deleteSyncScope : 'all_synced';
-      const result = await clearSyncedData(effectiveScope);
+      const result = await clearSyncedData('unsampled_only');
       if (result.success) {
         if (result.remainingCount === 0) {
           setInputUrl('');
@@ -816,7 +813,7 @@ export const GoogleSheetSyncView: React.FC = () => {
               </div>
             </div>
             <p className="text-[11px] text-slate-600 pt-1">
-              <strong>Penyimpanan Server Firebase:</strong> Data tiket, hasil penilaian sampling QA, dan hasil kalibrasi mutu otomatis tersimpan di server <strong>Firebase Firestore</strong> agar terbaca real-time di semua perangkat, IP, dan jaringan publik.
+              <strong>Penyimpanan Server Aplikasi:</strong> Data tiket, hasil penilaian sampling QA, dan hasil kalibrasi mutu otomatis tersimpan di server aplikasi agar terbaca real-time di semua perangkat, IP, dan jaringan publik.
             </p>
           </div>
         </form>
@@ -1299,51 +1296,13 @@ export const GoogleSheetSyncView: React.FC = () => {
               </div>
 
               {statistics.sampledCount > 0 ? (
-                <div className="space-y-2">
-                  <span className="font-bold text-slate-800 block">Pilih cakupan penghapusan:</span>
-                  <label
-                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
-                      deleteSyncScope === 'unsampled_only'
-                        ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
-                        : 'bg-white border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="delete-sync-scope"
-                      checked={deleteSyncScope === 'unsampled_only'}
-                      onChange={() => setDeleteSyncScope('unsampled_only')}
-                      className="mt-0.5 text-emerald-700"
-                    />
-                    <div>
-                      <span className="font-bold block">Hapus Tiket Belum Disampling Saja (Disarankan)</span>
-                      <span className="text-[11px] text-slate-600">
-                        Menghapus {Math.max(0, tickets.length - statistics.sampledCount)} tiket baru hasil sinkron. Data tiket yang sudah disampling tetap dipertahankan.
-                      </span>
-                    </div>
-                  </label>
-
-                  <label
-                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
-                      deleteSyncScope === 'all_synced'
-                        ? 'bg-rose-50 border-rose-300 text-rose-950'
-                        : 'bg-white border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="delete-sync-scope"
-                      checked={deleteSyncScope === 'all_synced'}
-                      onChange={() => setDeleteSyncScope('all_synced')}
-                      className="mt-0.5 text-rose-700"
-                    />
-                    <div>
-                      <span className="font-bold block">Hapus Semua Data Tiket Hasil Sinkron</span>
-                      <span className="text-[11px] text-slate-600">
-                        Menghapus seluruh {tickets.length} tiket dari daftar sinkronisasi dan mereset tautan/status sinkron. Riwayat nilai evaluasi QA yang sudah tersimpan tetap aman.
-                      </span>
-                    </div>
-                  </label>
+                <div className="p-3 rounded-xl border bg-emerald-50 border-emerald-300 text-emerald-950 space-y-1">
+                  <span className="font-bold block">Hapus Link Sinkron &amp; Tiket Belum Disampling</span>
+                  <span className="text-[11px] text-slate-700 block leading-relaxed">
+                    Menghapus tautan spreadsheet dan{' '}
+                    <strong>{Math.max(0, tickets.length - statistics.sampledCount)} tiket baru</strong> yang belum disampling. Seluruh{' '}
+                    <strong>{statistics.sampledCount} data yang sudah disampling &amp; dikalibrasi tetap aman dipertahankan</strong>.
+                  </span>
                 </div>
               ) : (
                 <p className="leading-relaxed">

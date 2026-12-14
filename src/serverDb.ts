@@ -81,6 +81,11 @@ export function loadServerDb(): ServerDatabase {
           evalDedupe.evaluations,
           deletedSet
         );
+        const reconciledTickets = ensureSampledTicketsFromEvaluations(
+          ticketDedupe.tickets,
+          evalDedupe.evaluations,
+          deletedSet
+        );
         const baseCfg = parsed.sheetConfig || {
           url: null,
           autoSync: false,
@@ -92,14 +97,15 @@ export function loadServerDb(): ServerDatabase {
           lastUpdated: parsed.lastUpdated || formatJakartaTime(new Date()),
           users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : INITIAL_USERS,
           indicators: Array.isArray(parsed.indicators) && parsed.indicators.length > 0 ? parsed.indicators : INITIAL_INDICATORS,
-          tickets: ticketDedupe.tickets,
+          tickets: reconciledTickets,
           evaluations: evalDedupe.evaluations,
           calibrations: Array.isArray(parsed.calibrations) ? parsed.calibrations : [],
           sheetConfig: {
             ...baseCfg,
             url: baseCfg.url ?? null,
-            totalSyncedRows: ticketDedupe.tickets.length,
+            totalSyncedRows: reconciledTickets.length,
             totalEvaluations: evalDedupe.evaluations.length,
+            totalCalibrations: Array.isArray(parsed.calibrations) ? parsed.calibrations.length : 0,
           },
           deletedEvaluationIds: Array.isArray(parsed.deletedEvaluationIds)
             ? Array.from(deletedSet)
@@ -108,7 +114,11 @@ export function loadServerDb(): ServerDatabase {
             ? { firestoreWriteQuotaDate: parsed.firestoreWriteQuotaDate }
             : {}),
         };
-        if (ticketDedupe.removedCount > 0 || evalDedupe.removedCount > 0) {
+        if (
+          ticketDedupe.removedCount > 0 ||
+          evalDedupe.removedCount > 0 ||
+          reconciledTickets.length !== ticketDedupe.tickets.length
+        ) {
           saveServerDb(memoryDb);
         }
         return memoryDb;
@@ -152,6 +162,38 @@ export function saveServerDb(db: ServerDatabase): void {
   } catch (err) {
     console.error('[ServerDB] Error writing db file:', err);
   }
+}
+
+export function ensureSampledTicketsFromEvaluations(
+  tickets: Ticket[],
+  evaluations: SamplingEvaluation[],
+  deletedIds?: Set<string>
+): Ticket[] {
+  const normKey = (no: unknown) => String(no ?? '').trim().toLowerCase();
+  const seen = new Set<string>();
+  const result = tickets.map((t) => {
+    const k = normKey(t.nomorTiket);
+    if (k) seen.add(k);
+    return t;
+  });
+
+  for (const ev of evaluations) {
+    if (!ev?.id) continue;
+    if (deletedIds && deletedIds.has(ev.id)) continue;
+    const rawNo = String(ev.nomorTiket || ev.ticket?.nomorTiket || '').trim();
+    const k = normKey(rawNo);
+    if (!k || seen.has(k)) continue;
+    if (ev.ticket && typeof ev.ticket === 'object') {
+      seen.add(k);
+      result.push({
+        ...ev.ticket,
+        nomorTiket: rawNo || String(ev.ticket.nomorTiket || '').trim(),
+        sampled: true,
+        samplingId: ev.id,
+      });
+    }
+  }
+  return result;
 }
 
 export function getServerDb(): ServerDatabase {
@@ -323,77 +365,72 @@ export function syncTicketsInDb(
 }
 
 /**
- * Delete previously synchronized tickets from server DB
+ * Delete previously synchronized unsampled spreadsheet tickets & clear sheet link from server DB,
+ * while always preserving all already-sampled tickets, evaluations, and calibrations.
  */
 export function clearSyncedTicketsInDb(
-  scope: 'unsampled_only' | 'all_synced' = 'all_synced'
+  _scope: 'unsampled_only' | 'all_synced' = 'unsampled_only'
 ): { deletedCount: number; remainingCount: number; db: ServerDatabase; message: string } {
   const db = loadServerDb();
   const previousCount = db.tickets.length;
+  const normKey = (no: unknown) => String(no ?? '').trim().toLowerCase();
 
-  if (scope === 'unsampled_only') {
-    const evalTicketSet = new Set(
-      db.evaluations.map((e) => String(e.nomorTiket || '').trim()).filter(Boolean)
-    );
-    const remaining = db.tickets.filter(
-      (t) => Boolean(t.sampled) || evalTicketSet.has(String(t.nomorTiket || '').trim())
-    );
-    const deletedCount = Math.max(0, previousCount - remaining.length);
-    db.tickets = remaining;
-
-    if (remaining.length === 0) {
-      db.sheetConfig = {
-        url: null,
-        autoSync: false,
-        totalSyncedRows: 0,
-        status: 'cleared',
-        syncRevision: Date.now(),
-      };
-    } else {
-      const dates = remaining.map((t) => t.tanggalTiket).filter(Boolean).sort();
-      const minDate = dates[0] || '';
-      const maxDate = dates[dates.length - 1] || '';
-      const dateRange =
-        minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
-      db.sheetConfig = {
-        ...db.sheetConfig,
-        totalSyncedRows: remaining.length,
-        dateRange,
-        status: 'cleared',
-        syncRevision: Date.now(),
-      };
+  const evalByNo = new Map<string, SamplingEvaluation>();
+  for (const e of db.evaluations) {
+    const k = normKey(e.nomorTiket || e.ticket?.nomorTiket);
+    if (k && !evalByNo.has(k)) {
+      evalByNo.set(k, e);
     }
-
-    saveServerDb(db);
-    return {
-      deletedCount,
-      remainingCount: remaining.length,
-      db,
-      message:
-        remaining.length === 0
-          ? `Berhasil menghapus ${deletedCount} data tiket hasil sinkronisasi.`
-          : `Berhasil menghapus ${deletedCount} tiket yang belum disampling (${remaining.length} tiket yang sudah disampling tetap dipertahankan).`,
-    };
   }
 
-  db.tickets = [];
+  const keptUnsorted = db.tickets
+    .filter((t) => {
+      const k = normKey(t.nomorTiket);
+      return Boolean(t.sampled) || (k !== '' && evalByNo.has(k));
+    })
+    .map((t) => {
+      const k = normKey(t.nomorTiket);
+      const matchedEval = k ? evalByNo.get(k) : undefined;
+      return matchedEval
+        ? { ...t, sampled: true, samplingId: t.samplingId || matchedEval.id }
+        : t;
+    });
+
+  const deletedSet = new Set<string>(db.deletedEvaluationIds || []);
+  const remaining = ensureSampledTicketsFromEvaluations(
+    keptUnsorted,
+    db.evaluations,
+    deletedSet
+  );
+  const deletedCount = Math.max(0, previousCount - remaining.length);
+  db.tickets = remaining;
+
+  const dates = remaining.map((t) => t.tanggalTiket).filter(Boolean).sort();
+  const minDate = dates[0] || '';
+  const maxDate = dates[dates.length - 1] || '';
+  const dateRange =
+    minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
+
   db.sheetConfig = {
     url: null,
     autoSync: false,
-    totalSyncedRows: 0,
+    totalSyncedRows: remaining.length,
+    totalEvaluations: db.evaluations.length,
+    totalCalibrations: db.calibrations.length,
+    ...(dateRange ? { dateRange } : {}),
     status: 'cleared',
     syncRevision: Date.now(),
   };
-  saveServerDb(db);
 
+  saveServerDb(db);
   return {
-    deletedCount: previousCount,
-    remainingCount: 0,
+    deletedCount,
+    remainingCount: remaining.length,
     db,
     message:
-      previousCount > 0
-        ? `Berhasil menghapus seluruh ${previousCount} data tiket hasil sinkronisasi dan mereset status sinkron.`
-        : 'Data sinkronisasi berhasil dibersihkan.',
+      remaining.length === 0
+        ? `Berhasil menghapus ${deletedCount} data tiket sinkronisasi dan mereset tautan spreadsheet.`
+        : `Tautan spreadsheet & ${deletedCount} tiket belum disampling berhasil dihapus (${remaining.length} data yang sudah disampling tetap dipertahankan).`,
   };
 }
 

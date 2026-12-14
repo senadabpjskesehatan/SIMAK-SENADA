@@ -1326,7 +1326,7 @@ export const IndicatorManagerView: React.FC = () => {
 
             <div className="p-6 space-y-4">
               <p className="text-xs text-slate-700 leading-relaxed">
-                Apakah Anda yakin ingin menghapus indikator penilaian mutu berikut dari sistem dan server Firestore?
+                Apakah Anda yakin ingin menghapus indikator penilaian mutu berikut dari sistem dan server aplikasi?
               </p>
 
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs">
@@ -1415,7 +1415,7 @@ export const IndicatorManagerView: React.FC = () => {
               </div>
 
               <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 text-[11px] leading-relaxed">
-                Data standar akan disimpan ke server Firestore dan disinkronkan secara real-time ke seluruh pengguna.
+                Data standar akan disimpan ke server aplikasi dan disinkronkan secara real-time ke seluruh pengguna.
               </div>
 
               <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2 text-xs">

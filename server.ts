@@ -8,6 +8,7 @@ import {
   syncTicketsInDb,
   clearSyncedTicketsInDb,
   deduplicateTicketsInDb,
+  ensureSampledTicketsFromEvaluations,
   saveEvaluationInDb,
   saveCalibrationInDb,
   updateEvaluationInDb,
@@ -909,18 +910,29 @@ app.post('/api/data/sync-state', (req, res) => {
           ? [...(current.evaluations || []), ...sanitizedState.evaluations]
           : current.evaluations || [];
       const evalDedupe = deduplicateEvaluationsByTicketNumber(combinedEvals, deletedSet);
-      const combinedTickets = isExplicitTicketReplace
-        ? sanitizedState.tickets || []
-        : Array.isArray(sanitizedState.tickets)
-          ? [...(current.tickets || []), ...sanitizedState.tickets]
-          : current.tickets || [];
+      const preservedCurrentSampled = !isClearingAll
+        ? (current.tickets || []).filter((t) => Boolean(t.sampled))
+        : [];
+      const combinedTickets = isClearingAll
+        ? []
+        : isExplicitTicketReplace
+          ? [...(sanitizedState.tickets || []), ...preservedCurrentSampled]
+          : Array.isArray(sanitizedState.tickets)
+            ? [...(current.tickets || []), ...sanitizedState.tickets]
+            : current.tickets || [];
       const ticketDedupe = deduplicateTicketsPrioritizingSampled(
         combinedTickets,
         evalDedupe.evaluations,
         deletedSet
       );
       merged.evaluations = evalDedupe.evaluations;
-      merged.tickets = ticketDedupe.tickets;
+      merged.tickets = isClearingAll
+        ? []
+        : ensureSampledTicketsFromEvaluations(
+            ticketDedupe.tickets,
+            evalDedupe.evaluations,
+            deletedSet
+          );
       if (merged.sheetConfig) {
         merged.sheetConfig = {
           ...merged.sheetConfig,
