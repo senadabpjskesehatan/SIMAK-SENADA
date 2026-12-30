@@ -188,7 +188,7 @@ export const LoginView: React.FC = () => {
               </p>
               <div className="flex items-center justify-center gap-1.5 text-[10px] text-teal-400 font-medium">
                 <Clock className="w-3 h-3 text-teal-400" />
-                <span>Sesi dibatasi maksimal 60 menit & otomatis logout saat browser ditutup</span>
+                <span>Sesi dibatasi maksimal 90 menit & otomatis logout saat browser ditutup</span>
               </div>
             </div>
           </div>

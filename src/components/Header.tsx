@@ -51,7 +51,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
 
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
-  const [minutesLeft, setMinutesLeft] = useState<number>(60);
+  const [minutesLeft, setMinutesLeft] = useState<number>(90);
 
   useEffect(() => {
     if (!sessionExpiresAt) return;
@@ -206,10 +206,10 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
 
           {/* User Profile & Actions */}
           <div className="flex items-center gap-2.5">
-            {/* Session Expiry Indicator (Maks 60 Menit & Auto-logout saat browser ditutup) */}
+            {/* Session Expiry Indicator (Maks 90 Menit & Auto-logout saat browser ditutup) */}
             <div
               className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200/90 bg-slate-50/90 text-slate-600 text-xs shadow-2xs"
-              title="Sesi login aktif terbatas maksimal 60 menit dan otomatis keluar saat browser ditutup"
+              title="Sesi login aktif terbatas maksimal 90 menit dan otomatis keluar saat browser ditutup"
             >
               <Clock className="w-3.5 h-3.5 text-teal-600 shrink-0" />
               <span className="text-[11px] font-medium">

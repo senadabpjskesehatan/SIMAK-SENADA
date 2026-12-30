@@ -919,8 +919,8 @@ const STORAGE_KEYS = {
   SCHEMA_VERSION: 'senada_data_schema_version',
 };
 
-// Maximum session duration: 60 minutes (3,600,000 ms)
-export const MAX_SESSION_DURATION_MS = 60 * 60 * 1000;
+// Maximum session duration: 90 minutes (5,400,000 ms)
+export const MAX_SESSION_DURATION_MS = 90 * 60 * 1000;
 
 // SessionStorage wrapper: auto-cleared whenever browser window/tab is closed
 export const safeSessionStorage = {
@@ -1172,7 +1172,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return null;
   });
 
-  // 1. Current User: Stored exclusively in sessionStorage and bounded by 60 minutes
+  // 1. Current User: Stored exclusively in sessionStorage and bounded by 90 minutes
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     // Check if session has expired or if browser was closed
     const expiresStr = safeSessionStorage.getItem(STORAGE_KEYS.SESSION_EXPIRES);
@@ -1188,7 +1188,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           console.error('Error parsing session user', e);
         }
       } else {
-        // Expired after 60 minutes
+        // Expired after 90 minutes
         safeSessionStorage.removeItem(STORAGE_KEYS.USER);
         safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_START);
         safeSessionStorage.removeItem(STORAGE_KEYS.SESSION_EXPIRES);
@@ -1479,7 +1479,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     safeStorage.removeItem(STORAGE_KEYS.USER);
   }, [currentUser]);
 
-  // Session monitor: Automatically logs out when 60 minutes limit is reached or on browser focus
+  // Session monitor: Automatically logs out when 90 minutes limit is reached or on browser focus
   const resetSessionTimer = React.useCallback(() => {
     const now = Date.now();
     const newExpiresAt = now + MAX_SESSION_DURATION_MS;
@@ -1493,7 +1493,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const checkSessionExpiration = () => {
       const now = Date.now();
       if (now >= sessionExpiresAt) {
-        logout('Sesi login Anda telah berakhir (maksimal 60 menit). Silakan masuk kembali.');
+        logout('Sesi login Anda telah berakhir (maksimal 90 menit). Silakan masuk kembali.');
       }
     };
 
