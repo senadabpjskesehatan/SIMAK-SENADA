@@ -1,4 +1,5 @@
 import http from 'http';
+import zlib from 'zlib';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -8,6 +9,7 @@ dotenv.config({ quiet: true });
 import {
   ServerDatabase,
   loadDbFromCloudSql,
+  getDbVersionFromCloudSql,
   syncTicketsInCloudSql,
   clearSyncedTicketsInCloudSql,
   deduplicateTicketsInCloudSql,
@@ -24,6 +26,7 @@ import {
   mergeLocalStateInCloudSql,
   syncFullStateInCloudSql,
   getSheetSyncLogsFromCloudSql,
+  deleteSheetSyncLogFromCloudSql,
 } from './src/db/cloudSqlStore.ts';
 
 function getCliArg(name: string): string | undefined {
@@ -610,7 +613,13 @@ app.all(['/api/proxy-drive', '/api/data/proxy-drive'], async (req, res) => {
 const sseClients: express.Response[] = [];
 
 function broadcastDbUpdate(db: ServerDatabase) {
-  const payload = `data: ${JSON.stringify({ type: 'SYNC_UPDATE', db, timestamp: Date.now() })}\n\n`;
+  const payload = `data: ${JSON.stringify({
+    type: 'SYNC_SIGNAL',
+    version: db.version,
+    syncRevision: Number(db.sheetConfig?.syncRevision || 0),
+    lastUpdated: db.lastUpdated,
+    timestamp: Date.now(),
+  })}\n\n`;
   for (let i = sseClients.length - 1; i >= 0; i--) {
     const client = sseClients[i];
     try {
@@ -621,7 +630,53 @@ function broadcastDbUpdate(db: ServerDatabase) {
   }
 }
 
-// 1. SSE Real-Time Event Stream
+function broadcastForceRefresh(info: {
+  version: number;
+  syncRevision: number;
+  lastUpdated: string;
+  triggeredBy?: string;
+}) {
+  const payload = `data: ${JSON.stringify({
+    type: 'FORCE_REFRESH',
+    version: info.version,
+    syncRevision: info.syncRevision,
+    lastUpdated: info.lastUpdated,
+    triggeredBy: info.triggeredBy || '',
+    timestamp: Date.now(),
+  })}\n\n`;
+  for (let i = sseClients.length - 1; i >= 0; i--) {
+    const client = sseClients[i];
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.splice(i, 1);
+    }
+  }
+  return sseClients.length;
+}
+
+function sendJsonMaybeGzip(req: express.Request, res: express.Response, payload: unknown) {
+  const json = JSON.stringify(payload);
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (json.length > 16384 && acceptEncoding.includes('gzip')) {
+    zlib.gzip(json, (err, compressed) => {
+      if (err) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.send(json);
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.send(compressed);
+    });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.send(json);
+}
+
+// 1. SSE Real-Time Event Stream (lightweight handshake — never triggers full 1.2MB DB dump per reconnect)
 app.get('/api/data/events', async (_req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -635,12 +690,12 @@ app.get('/api/data/events', async (_req, res) => {
   sseClients.push(res);
 
   try {
-    const currentDb = await loadDbFromCloudSql();
+    const versionInfo = await getDbVersionFromCloudSql();
     res.write(
-      `data: ${JSON.stringify({ type: 'INITIAL_STATE', db: currentDb, timestamp: Date.now() })}\n\n`
+      `data: ${JSON.stringify({ type: 'CONNECTED', ...versionInfo, timestamp: Date.now() })}\n\n`
     );
   } catch (err) {
-    console.error('Error loading initial SSE state from Cloud SQL:', err);
+    console.error('Error reading SSE initial version from Cloud SQL:', err);
   }
 
   // Heartbeat ping every 25 seconds to keep connection alive
@@ -659,15 +714,57 @@ app.get('/api/data/events', async (_req, res) => {
   });
 });
 
-// 2. GET Full Server Database (Cloud SQL)
-app.get('/api/data', async (_req, res) => {
+// 1b. GET Lightweight DB Version (Cloud SQL) — prevents downloading 1.2MB when unchanged
+app.get('/api/data/version', async (_req, res) => {
+  try {
+    const info = await getDbVersionFromCloudSql();
+    res.json({ success: true, ...info });
+  } catch (err: any) {
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memeriksa versi server Cloud SQL.' });
+  }
+});
+
+// 2. GET Full Server Database (Cloud SQL, gzipped when supported)
+app.get('/api/data', async (req, res) => {
   try {
     const db = await loadDbFromCloudSql();
-    res.json({ success: true, db });
+    sendJsonMaybeGzip(req, res, { success: true, db });
   } catch (err: any) {
     res
       .status(500)
       .json({ success: false, error: err?.message || 'Gagal memuat basis data server Cloud SQL.' });
+  }
+});
+
+// 2a. POST Force Refresh & Broadcast to All Connected Devices/Users (Cloud SQL)
+app.post('/api/data/broadcast-refresh', async (req, res) => {
+  try {
+    const triggeredBy =
+      typeof req.body?.triggeredBy === 'string' ? req.body.triggeredBy.trim().slice(0, 120) : '';
+    const db = await loadDbFromCloudSql();
+    const syncRevision = Number(db.sheetConfig?.syncRevision || 0);
+    const connectedDevices = broadcastForceRefresh({
+      version: db.version,
+      syncRevision,
+      lastUpdated: db.lastUpdated,
+      triggeredBy,
+    });
+    sendJsonMaybeGzip(req, res, {
+      success: true,
+      version: db.version,
+      syncRevision,
+      lastUpdated: db.lastUpdated,
+      connectedDevices,
+      db,
+    });
+  } catch (err: any) {
+    console.error('Error broadcasting refresh from Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal memperbarui dan menyinkronkan data ke semua perangkat.',
+    });
   }
 });
 
@@ -686,19 +783,75 @@ app.get('/api/data/sync-logs', async (req, res) => {
   }
 });
 
+// 2c. DELETE a Single Sync Log Entry (Cloud SQL)
+app.delete('/api/data/sync-logs/:id', async (req, res) => {
+  try {
+    const idParam = Number(req.params.id);
+    if (!Number.isInteger(idParam) || idParam <= 0) {
+      return res.status(400).json({ success: false, error: 'ID riwayat tidak valid.' });
+    }
+    const deleted = await deleteSheetSyncLogFromCloudSql(idParam);
+    if (!deleted) {
+      return res
+        .status(404)
+        .json({ success: false, error: 'Catatan riwayat sinkronisasi tidak ditemukan.' });
+    }
+    return res.json({ success: true, deletedId: idParam });
+  } catch (err: any) {
+    console.error('Error deleting sync log in Cloud SQL:', err);
+    return res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal menghapus riwayat sinkronisasi.' });
+  }
+});
+
 // 3. POST Sync Tickets (Gunakan Data / Tambah Data) -> Cloud SQL
 app.post('/api/data/sync-tickets', async (req, res) => {
   try {
-    const { tickets, mode, sheetUrl, sourceName, syncedBy } = req.body || {};
+    const { tickets, mode, sheetUrl, sourceName, syncedBy, lightweight } = req.body || {};
     if (!Array.isArray(tickets)) {
       return res.status(400).json({ success: false, error: 'Data tiket tidak valid.' });
     }
+    const isLightweight = Boolean(lightweight);
     const result = await syncTicketsInCloudSql(tickets, mode || 'use_data', sheetUrl, {
       sourceName: typeof sourceName === 'string' ? sourceName : undefined,
       syncedBy: typeof syncedBy === 'string' ? syncedBy : undefined,
+      includeDb: !isLightweight,
     });
-    broadcastDbUpdate(result.db);
-    res.json({ success: true, ...result });
+
+    if (sseClients.length > 0) {
+      setImmediate(async () => {
+        try {
+          const fullDb = result.db || (await loadDbFromCloudSql());
+          broadcastDbUpdate(fullDb);
+        } catch (broadcastErr) {
+          console.error('Error broadcasting sync-tickets SSE update:', broadcastErr);
+        }
+      });
+    }
+
+    if (isLightweight) {
+      return res.json({
+        success: true,
+        addedCount: result.addedCount,
+        totalCount: result.totalCount,
+        message: result.message,
+        version: result.version,
+        lastUpdated: result.lastUpdated,
+        sheetConfig: result.sheetConfig,
+      });
+    }
+
+    return res.json({
+      success: true,
+      addedCount: result.addedCount,
+      totalCount: result.totalCount,
+      message: result.message,
+      version: result.version,
+      lastUpdated: result.lastUpdated,
+      sheetConfig: result.sheetConfig,
+      db: result.db,
+    });
   } catch (err: any) {
     console.error('Error sync-tickets in Cloud SQL:', err);
     res

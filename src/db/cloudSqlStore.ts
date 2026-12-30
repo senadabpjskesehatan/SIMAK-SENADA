@@ -53,10 +53,46 @@ export interface SheetSyncLogEntry {
 const META_SERVER_STATE = 'server_state';
 const META_SHEET_CONFIG = 'sheet_config';
 const META_DELETED_EVAL_IDS = 'deleted_evaluation_ids';
-const BATCH_SIZE = 200;
+const BATCH_SIZE = 500;
+
+function sanitizePgText(val: unknown): string {
+  return String(val ?? '').replace(/\u0000/g, '');
+}
 
 let migrationPromise: Promise<void> | null = null;
 let migrationVerified = false;
+let readEpoch = 0;
+let inFlightDbLoad: { epoch: number; promise: Promise<ServerDatabase> } | null = null;
+
+function isTransientPgError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string; cause?: { code?: string; message?: string } } | null;
+  const code = String(e?.code || e?.cause?.code || '');
+  const msg = String(e?.message || e?.cause?.message || '').toLowerCase();
+  if (
+    ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED', '57P01', '57P02', '57P03', '08000', '08003', '08006'].includes(
+      code
+    )
+  ) {
+    return true;
+  }
+  return (
+    msg.includes('connection terminated unexpectedly') ||
+    msg.includes('connection terminated due to connection timeout') ||
+    msg.includes('timeout expired') ||
+    msg.includes('socket hang up') ||
+    msg.includes('server closed the connection unexpectedly')
+  );
+}
+
+async function withTransientRetry<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (err) {
+    if (!isTransientPgError(err)) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return operation();
+  }
+}
 
 function wrapDbError(context: string, publicMessage: string, error: unknown): Error {
   console.error(`[CloudSQL] ${context}:`, error);
@@ -184,18 +220,18 @@ function mapRowToIndicator(r: typeof indicators.$inferSelect): Indicator {
 
 function mapTicketToRow(t: Ticket) {
   return {
-    nomorTiket: String(t.nomorTiket ?? '').trim(),
-    tanggalTiket: String(t.tanggalTiket ?? ''),
-    kategori: String(t.kategori ?? ''),
-    pokokMasalah: String(t.pokokMasalah ?? ''),
-    topikMasalah: String(t.topikMasalah ?? ''),
-    isiKeluhan: String(t.isiKeluhan ?? ''),
-    isiJawaban: String(t.isiJawaban ?? ''),
+    nomorTiket: sanitizePgText(t.nomorTiket).trim(),
+    tanggalTiket: sanitizePgText(t.tanggalTiket),
+    kategori: sanitizePgText(t.kategori),
+    pokokMasalah: sanitizePgText(t.pokokMasalah),
+    topikMasalah: sanitizePgText(t.topikMasalah),
+    isiKeluhan: sanitizePgText(t.isiKeluhan),
+    isiJawaban: sanitizePgText(t.isiJawaban),
     rating: sanitizeRating(t.rating),
-    namaPetugas: String(t.namaPetugas ?? ''),
-    interaksi: t.interaksi ?? null,
+    namaPetugas: sanitizePgText(t.namaPetugas),
+    interaksi: t.interaksi !== undefined && t.interaksi !== null ? sanitizePgText(t.interaksi) : null,
     sampled: Boolean(t.sampled),
-    samplingId: t.samplingId ?? null,
+    samplingId: t.samplingId ? sanitizePgText(t.samplingId) : null,
     updatedAt: new Date(),
   };
 }
@@ -614,6 +650,8 @@ async function bumpVersionTx(
       version
     );
   }
+  readEpoch += 1;
+  inFlightDbLoad = null;
   return { version, lastUpdated };
 }
 
@@ -747,9 +785,46 @@ export async function ensureCloudSqlInitialized(): Promise<void> {
   return migrationPromise;
 }
 
-export async function loadDbFromCloudSql(): Promise<ServerDatabase> {
+export async function getDbVersionFromCloudSql(): Promise<{
+  version: number;
+  syncRevision: number;
+  lastUpdated: string;
+}> {
   await ensureCloudSqlInitialized();
   try {
+    return await withTransientRetry(async () => {
+      const metaRows = await sqlDb
+        .select({
+          key: appMeta.key,
+          value: appMeta.value,
+          version: appMeta.version,
+        })
+        .from(appMeta)
+        .where(inArray(appMeta.key, [META_SERVER_STATE, META_SHEET_CONFIG]));
+
+      const metaMap = new Map(metaRows.map((m) => [m.key, m]));
+      const serverStateMeta = metaMap.get(META_SERVER_STATE);
+      const sheetMeta = metaMap.get(META_SHEET_CONFIG);
+      const serverStateVal = (serverStateMeta?.value || {}) as { lastUpdated?: string };
+      const sheetVal = (sheetMeta?.value || {}) as { syncRevision?: number };
+      return {
+        version: serverStateMeta?.version ?? 1,
+        syncRevision: Number(sheetVal.syncRevision || 0),
+        lastUpdated: serverStateVal.lastUpdated || '',
+      };
+    });
+  } catch (err) {
+    throw wrapDbError(
+      'getDbVersionFromCloudSql',
+      'Gagal memeriksa versi data di server Cloud SQL.',
+      err
+    );
+  }
+}
+
+async function runLoadDbFromCloudSql(): Promise<ServerDatabase> {
+  await ensureCloudSqlInitialized();
+  return withTransientRetry(async () => {
     const [metaRows, userRows, indicatorRows, ticketRows, evalRows, calRows] = await Promise.all([
       sqlDb.select().from(appMeta),
       sqlDb.select().from(users).orderBy(users.sortOrder, users.id),
@@ -807,46 +882,88 @@ export async function loadDbFromCloudSql(): Promise<ServerDatabase> {
       deletedEvaluationIds: deletedIds,
       storageEngine: 'cloud_sql',
     };
-  } catch (err) {
-    throw wrapDbError(
-      'loadDbFromCloudSql',
-      'Gagal memuat data dari server Cloud SQL.',
-      err
-    );
+  });
+}
+
+export async function loadDbFromCloudSql(): Promise<ServerDatabase> {
+  const currentEpoch = readEpoch;
+  if (inFlightDbLoad && inFlightDbLoad.epoch === currentEpoch) {
+    return inFlightDbLoad.promise;
   }
+
+  const promise = runLoadDbFromCloudSql()
+    .catch((err) => {
+      throw wrapDbError(
+        'loadDbFromCloudSql',
+        'Gagal memuat data dari server Cloud SQL.',
+        err
+      );
+    })
+    .finally(() => {
+      if (inFlightDbLoad && inFlightDbLoad.promise === promise) {
+        inFlightDbLoad = null;
+      }
+    });
+
+  inFlightDbLoad = { epoch: currentEpoch, promise };
+  return promise;
 }
 
 export async function syncTicketsInCloudSql(
   incomingTickets: Ticket[],
   mode: 'use_data' | 'append_data' = 'use_data',
   sheetUrl?: string,
-  meta?: { sourceName?: string; syncedBy?: string }
-): Promise<{ tickets: Ticket[]; addedCount: number; totalCount: number; message: string; db: ServerDatabase }> {
+  meta?: { sourceName?: string; syncedBy?: string; includeDb?: boolean }
+): Promise<{
+  tickets?: Ticket[];
+  addedCount: number;
+  totalCount: number;
+  message: string;
+  version: number;
+  lastUpdated: string;
+  sheetConfig: GoogleSheetConfig;
+  db?: ServerDatabase;
+}> {
   await ensureCloudSqlInitialized();
   try {
-    const current = await loadDbFromCloudSql();
+    const [existingTicketRows, evalMetaRows, calCountRows, sheetMetaRows] = await Promise.all([
+      sqlDb.select().from(tickets),
+      sqlDb
+        .select({ id: evaluations.id, nomorTiket: evaluations.nomorTiket })
+        .from(evaluations),
+      sqlDb.select({ count: sql<number>`count(*)::int` }).from(calibrations),
+      sqlDb.select().from(appMeta).where(eq(appMeta.key, META_SHEET_CONFIG)).limit(1),
+    ]);
+
+    const currentSheetCfg =
+      sheetMetaRows[0]?.value && typeof sheetMetaRows[0].value === 'object'
+        ? (sheetMetaRows[0].value as GoogleSheetConfig)
+        : defaultSheetConfig();
+    const totalCalibrations = Number(calCountRows[0]?.count ?? 0);
 
     const sampledSet = new Set<string>();
     const evalMap = new Map<string, string>();
-    current.evaluations.forEach((e) => {
+    for (const e of evalMetaRows) {
       const num = normTicketKey(e.nomorTiket);
       if (num) {
         sampledSet.add(num);
         evalMap.set(num, e.id);
       }
-    });
+    }
 
     const existingSampledTickets: Ticket[] = [];
     const existingTicketMap = new Map<string, Ticket>();
     const dedupedExisting: Ticket[] = [];
+    const dedupedIndexByKey = new Map<string, number>();
 
-    current.tickets.forEach((t) => {
+    for (const r of existingTicketRows) {
+      const t = mapRowToTicket(r);
       const key = normTicketKey(t.nomorTiket);
-      if (!key) return;
+      if (!key) continue;
       const isSampled = Boolean(t.sampled) || sampledSet.has(key);
       const normalizedTicket: Ticket = {
         ...t,
-        nomorTiket: String(t.nomorTiket ?? '').trim(),
+        nomorTiket: sanitizePgText(t.nomorTiket).trim(),
         rating: sanitizeRating(t.rating),
         sampled: isSampled,
         samplingId: t.samplingId || (isSampled ? evalMap.get(key) : undefined),
@@ -854,46 +971,52 @@ export async function syncTicketsInCloudSql(
       const prev = existingTicketMap.get(key);
       if (!prev) {
         existingTicketMap.set(key, normalizedTicket);
+        dedupedIndexByKey.set(key, dedupedExisting.length);
         dedupedExisting.push(normalizedTicket);
       } else if (!prev.sampled && normalizedTicket.sampled) {
         existingTicketMap.set(key, normalizedTicket);
-        const idx = dedupedExisting.findIndex((x) => normTicketKey(x.nomorTiket) === key);
-        if (idx !== -1) dedupedExisting[idx] = normalizedTicket;
+        const idx = dedupedIndexByKey.get(key);
+        if (idx !== undefined) dedupedExisting[idx] = normalizedTicket;
       }
-    });
+    }
 
-    dedupedExisting.forEach((t) => {
+    for (const t of dedupedExisting) {
       if (t.sampled) existingSampledTickets.push(t);
-    });
+    }
 
     let finalTickets: Ticket[] = [];
     let addedCount = 0;
 
     if (mode === 'append_data') {
       finalTickets = [...dedupedExisting];
+      const finalIndexByKey = new Map<string, number>(dedupedIndexByKey);
       for (const inc of incomingTickets) {
-        const key = normTicketKey(inc.nomorTiket);
+        const cleanNo = sanitizePgText(inc?.nomorTiket).trim();
+        const key = cleanNo.toLowerCase();
         if (!key) continue;
         if (!existingTicketMap.has(key)) {
           const isSampled = sampledSet.has(key);
           const ticketToAdd: Ticket = {
             ...inc,
-            nomorTiket: String(inc.nomorTiket ?? '').trim(),
+            nomorTiket: cleanNo,
             rating: sanitizeRating(inc.rating),
             sampled: isSampled,
             samplingId: isSampled ? evalMap.get(key) : undefined,
           };
+          finalIndexByKey.set(key, finalTickets.length);
           finalTickets.push(ticketToAdd);
           existingTicketMap.set(key, ticketToAdd);
           addedCount++;
         } else {
-          const idx = finalTickets.findIndex((t) => normTicketKey(t.nomorTiket) === key);
-          if (idx !== -1) {
+          const idx = finalIndexByKey.get(key);
+          if (idx !== undefined) {
             const existing = finalTickets[idx];
             const isSampled = Boolean(existing.sampled) || sampledSet.has(key);
             finalTickets[idx] = {
               ...existing,
-              ...(existing.interaksi === undefined && inc.interaksi ? { interaksi: inc.interaksi } : {}),
+              ...(existing.interaksi === undefined && inc.interaksi
+                ? { interaksi: sanitizePgText(inc.interaksi) }
+                : {}),
               sampled: isSampled,
               samplingId: existing.samplingId || (isSampled ? evalMap.get(key) : undefined),
             };
@@ -906,7 +1029,8 @@ export async function syncTicketsInCloudSql(
 
       const incomingMap = new Map<string, Ticket>();
       for (const inc of incomingTickets) {
-        const key = normTicketKey(inc.nomorTiket);
+        const cleanNo = sanitizePgText(inc?.nomorTiket).trim();
+        const key = cleanNo.toLowerCase();
         if (!key || incomingMap.has(key)) continue;
         const existingSampled = sampledMap.get(key);
         const isSampled = sampledSet.has(key) || Boolean(existingSampled);
@@ -914,14 +1038,14 @@ export async function syncTicketsInCloudSql(
           ? {
               ...existingSampled,
               ...(existingSampled.interaksi === undefined && inc.interaksi
-                ? { interaksi: inc.interaksi }
+                ? { interaksi: sanitizePgText(inc.interaksi) }
                 : {}),
               sampled: true,
               samplingId: existingSampled.samplingId || evalMap.get(key),
             }
           : {
               ...inc,
-              nomorTiket: String(inc.nomorTiket ?? '').trim(),
+              nomorTiket: cleanNo,
               rating: sanitizeRating(inc.rating),
               sampled: isSampled,
               samplingId: isSampled ? evalMap.get(key) : undefined,
@@ -946,11 +1070,11 @@ export async function syncTicketsInCloudSql(
       minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} s.d. ${maxDate}`) : undefined;
 
     const nextSheetConfig: GoogleSheetConfig = {
-      ...current.sheetConfig,
-      url: sheetUrl || current.sheetConfig.url || null,
+      ...currentSheetCfg,
+      url: sheetUrl || currentSheetCfg.url || null,
       totalSyncedRows: finalTickets.length,
-      totalEvaluations: current.evaluations.length,
-      totalCalibrations: current.calibrations.length,
+      totalEvaluations: evalMetaRows.length,
+      totalCalibrations,
       ...(dateRange ? { dateRange } : {}),
       lastSyncedAt: formatJakartaTime(new Date()),
       status: 'success',
@@ -959,35 +1083,52 @@ export async function syncTicketsInCloudSql(
       ...(meta?.syncedBy ? { syncedBy: meta.syncedBy } : {}),
     };
 
-    await sqlDb.transaction(async (tx) => {
+    const metaResult = await sqlDb.transaction(async (tx) => {
       if (mode === 'use_data') {
         await replaceTicketsTx(tx, finalTickets);
       } else {
         await upsertTicketsTx(tx, finalTickets);
       }
-      await bumpVersionTx(tx, { sheetConfig: nextSheetConfig });
+      const bumped = await bumpVersionTx(tx, { sheetConfig: nextSheetConfig });
       await tx.insert(sheetSyncLogs).values({
-        sourceName:
-          meta?.sourceName ||
-          (sheetUrl ? 'Google Sheet' : 'Sinkron Data Tiket'),
-        sourceUrl: sheetUrl || nextSheetConfig.url || null,
+        sourceName: sanitizePgText(
+          meta?.sourceName || (sheetUrl ? 'Google Sheet' : 'Sinkron Data Tiket')
+        ),
+        sourceUrl: sheetUrl ? sanitizePgText(sheetUrl) : nextSheetConfig.url || null,
         syncMode: mode,
         rowCount: incomingTickets.length,
         addedCount,
-        syncedBy: meta?.syncedBy || null,
+        syncedBy: meta?.syncedBy ? sanitizePgText(meta.syncedBy) : null,
       });
+      return bumped;
     });
+
+    const message =
+      mode === 'append_data'
+        ? `Berhasil menambah ${addedCount} data baru ke Cloud SQL tanpa duplikasi. Total tiket tersimpan: ${finalTickets.length}.`
+        : `Berhasil menyimpan ${finalTickets.length} data ke Cloud SQL (data sampled & kalibrasi tetap terjaga).`;
+
+    if (meta?.includeDb === false) {
+      return {
+        addedCount,
+        totalCount: finalTickets.length,
+        message,
+        version: metaResult.version,
+        lastUpdated: metaResult.lastUpdated,
+        sheetConfig: nextSheetConfig,
+      };
+    }
 
     const updatedDb = await loadDbFromCloudSql();
     return {
       tickets: updatedDb.tickets,
       addedCount,
       totalCount: updatedDb.tickets.length,
+      message,
+      version: updatedDb.version,
+      lastUpdated: updatedDb.lastUpdated,
+      sheetConfig: updatedDb.sheetConfig,
       db: updatedDb,
-      message:
-        mode === 'append_data'
-          ? `Berhasil menambah ${addedCount} data baru ke Cloud SQL tanpa duplikasi. Total tiket tersimpan: ${updatedDb.tickets.length}.`
-          : `Berhasil menyimpan ${updatedDb.tickets.length} data ke Cloud SQL (data sampled & kalibrasi tetap terjaga).`,
     };
   } catch (err) {
     throw wrapDbError(
@@ -1743,6 +1884,27 @@ export async function getSheetSyncLogsFromCloudSql(
     throw wrapDbError(
       'getSheetSyncLogsFromCloudSql',
       'Gagal memuat riwayat sinkronisasi Google Sheet dari Cloud SQL.',
+      err
+    );
+  }
+}
+
+export async function deleteSheetSyncLogFromCloudSql(id: number): Promise<boolean> {
+  await ensureCloudSqlInitialized();
+  try {
+    const safeId = Math.floor(id);
+    if (!Number.isFinite(safeId) || safeId <= 0) {
+      return false;
+    }
+    const deleted = await sqlDb
+      .delete(sheetSyncLogs)
+      .where(eq(sheetSyncLogs.id, safeId))
+      .returning({ id: sheetSyncLogs.id });
+    return deleted.length > 0;
+  } catch (err) {
+    throw wrapDbError(
+      'deleteSheetSyncLogFromCloudSql',
+      'Gagal menghapus catatan riwayat sinkronisasi dari Cloud SQL.',
       err
     );
   }

@@ -514,7 +514,12 @@ const safeStorage = {
     } catch (err) {
       console.warn(`[SENADA Storage] QuotaExceededError on key "${key}". Cleaning non-essential keys...`, err);
       try {
-        const allowed = Object.values(STORAGE_KEYS);
+        const allowed = [
+          ...Object.values(STORAGE_KEYS),
+          LOCAL_EVAL_UPSERTS_KEY,
+          LOCAL_EVAL_DELETES_KEY,
+          LOCAL_CAL_UPSERTS_KEY,
+        ];
         for (let i = window.localStorage.length - 1; i >= 0; i--) {
           const k = window.localStorage.key(i);
           if (k && !allowed.includes(k)) {
@@ -1067,30 +1072,75 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // ==========================================
   // MULTI-IP, MULTI-DEVICE, REALTIME SERVER SYNC
   // ==========================================
-  const callServerApi = useCallback(async (endpoint: string, method = 'POST', body?: any, timeoutMs = 20000) => {
-    try {
-      const res = await fetch(`/api/data${endpoint}`, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal:
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(timeoutMs)
-            : undefined,
-      });
-      if (!res.ok) {
-        console.warn(`[Server API] ${endpoint} returned status ${res.status}`);
-        return null;
+  const inFlightFullFetchRef = useRef<Promise<any> | null>(null);
+
+  const callServerApi = useCallback(async (endpoint: string, method = 'POST', body?: any, timeoutMs = 25000) => {
+    const upperMethod = String(method || 'POST').toUpperCase();
+    const maxAttempts = upperMethod === 'GET' ? 2 : 1;
+    let lastFailure: any = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(`/api/data${endpoint}`, {
+          method: upperMethod,
+          headers: { 'Content-Type': 'application/json' },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal:
+            typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+              ? AbortSignal.timeout(timeoutMs)
+              : undefined,
+        });
+        const rawText = await res.text();
+        let parsed: any = null;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!res.ok) {
+          console.warn(
+            `[Server API] ${endpoint} returned status ${res.status} (attempt ${attempt}/${maxAttempts})`,
+            parsed?.error || rawText?.slice(0, 200)
+          );
+          lastFailure = {
+            success: false,
+            status: res.status,
+            error: parsed?.error || `Server merespons HTTP ${res.status}.`,
+          };
+          if (attempt < maxAttempts && res.status >= 500) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            continue;
+          }
+          return lastFailure;
+        }
+        return parsed;
+      } catch (err: any) {
+        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        console.warn(`[Server API] ${endpoint} network error (attempt ${attempt}/${maxAttempts}):`, err);
+        lastFailure = {
+          success: false,
+          networkError: true,
+          error: isTimeout
+            ? 'Waktu tunggu koneksi ke server Cloud SQL habis.'
+            : err?.message || 'Koneksi ke server terputus.',
+        };
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
       }
-      return await res.json();
-    } catch (err) {
-      console.warn(`[Server API] ${endpoint} network error:`, err);
-      return null;
     }
+
+    return lastFailure || {
+      success: false,
+      networkError: true,
+      error: 'Koneksi ke server Cloud SQL gagal.',
+    };
   }, []);
 
-  const applyServerDb = useCallback((dbData: any) => {
+  const applyServerDb = useCallback((dbData: any, options?: { force?: boolean }) => {
     if (!dbData || typeof dbData !== 'object') return;
+    const force = Boolean(options?.force);
 
     const incomingVersion = Number(dbData.version || 0);
     const incomingCfg =
@@ -1099,8 +1149,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         : null;
     const incomingRev = Number(incomingCfg?.syncRevision || 0);
 
-    // Ignore duplicate polls or out-of-order older snapshots once the same/newer server version is active
+    // Ignore duplicate polls or out-of-order older snapshots unless an explicit force refresh was triggered
     if (
+      !force &&
       lastServerVersionRef.current > 0 &&
       incomingVersion > 0 &&
       incomingVersion <= lastServerVersionRef.current &&
@@ -1109,11 +1160,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
-    if (incomingVersion > lastServerVersionRef.current) {
-      lastServerVersionRef.current = incomingVersion;
-    }
-    if (incomingRev > lastServerRevisionRef.current) {
-      lastServerRevisionRef.current = incomingRev;
+    if (force) {
+      if (incomingVersion > 0) lastServerVersionRef.current = incomingVersion;
+      if (incomingRev > 0) lastServerRevisionRef.current = incomingRev;
+    } else {
+      if (incomingVersion > lastServerVersionRef.current) {
+        lastServerVersionRef.current = incomingVersion;
+      }
+      if (incomingRev > lastServerRevisionRef.current) {
+        lastServerRevisionRef.current = incomingRev;
+      }
     }
 
     if (Array.isArray(dbData.users) && dbData.users.length > 0) {
@@ -1383,44 +1439,90 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return res;
   }, [callServerApi, applyServerDb]);
 
+  const fetchFullServerDb = useCallback(async () => {
+    if (inFlightFullFetchRef.current) {
+      return inFlightFullFetchRef.current;
+    }
+    const promise = callServerApi('', 'GET', undefined, 25000).finally(() => {
+      if (inFlightFullFetchRef.current === promise) {
+        inFlightFullFetchRef.current = null;
+      }
+    });
+    inFlightFullFetchRef.current = promise;
+    return promise;
+  }, [callServerApi]);
+
+  const fetchLatestDbIfChanged = useCallback(async () => {
+    if (lastServerVersionRef.current <= 0) {
+      const res = await fetchFullServerDb();
+      if (res && res.success && res.db) {
+        applyServerDb(res.db);
+      }
+      return;
+    }
+    const verRes = await callServerApi('/version', 'GET', undefined, 10000);
+    if (!verRes || !verRes.success) return;
+    const remoteVer = Number(verRes.version || 0);
+    const remoteRev = Number(verRes.syncRevision || 0);
+    if (remoteVer > lastServerVersionRef.current || remoteRev > lastServerRevisionRef.current) {
+      const fullRes = await fetchFullServerDb();
+      if (fullRes && fullRes.success && fullRes.db) {
+        applyServerDb(fullRes.db);
+      }
+    }
+  }, [callServerApi, fetchFullServerDb, applyServerDb]);
+
   const syncFirebaseCloudData = useCallback(async (): Promise<{ success: boolean; message: string; count?: number }> => {
     setIsFirebaseSyncing(true);
     setIsHydratingRemoteSync(true);
     try {
       await pushLocalMutationsToServer();
-      const res = await callServerApi('', 'GET');
+      let res = await callServerApi(
+        '/broadcast-refresh',
+        'POST',
+        { triggeredBy: currentUser?.name || currentUser?.username || 'Pengguna' },
+        25000
+      );
+      if (!res || !res.success || !res.db) {
+        res = await fetchFullServerDb();
+      }
       if (res && res.success && res.db) {
-        applyServerDb(res.db);
+        applyServerDb(res.db, { force: true });
+        const devInfo =
+          typeof res.connectedDevices === 'number' && res.connectedDevices > 1
+            ? ` dan disinkronkan ke ${res.connectedDevices} perangkat aktif`
+            : ' dan disinkronkan ke seluruh perangkat aktif';
         return {
           success: true,
-          message: `Sinkronisasi Cloud SQL berhasil (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi).`,
+          message: `Data terbaru berhasil dimuat dari Cloud SQL${devInfo} (${latestTicketsRef.current.length} tiket, ${latestEvaluationsRef.current.length} sampling, ${latestCalibrationsRef.current.length} kalibrasi).`,
           count: latestTicketsRef.current.length,
         };
       }
+      const detail = res?.error ? ` (${res.error})` : '';
       return {
         success: false,
-        message: 'Server Cloud SQL sedang tidak merespons. Menggunakan penyimpanan lokal sementara.',
+        message: `Gagal terhubung ke server Cloud SQL${detail}. Data yang sudah tampil belum berubah — silakan coba tekan Segarkan Data beberapa saat lagi.`,
       };
     } catch (err: any) {
       return {
         success: false,
-        message: err?.message || 'Gagal menyinkronkan data dari server aplikasi.',
+        message: err?.message || 'Gagal menyinkronkan data dari server Cloud SQL.',
       };
     } finally {
       setIsFirebaseSyncing(false);
       setIsHydratingRemoteSync(false);
     }
-  }, [callServerApi, applyServerDb, pushLocalMutationsToServer]);
+  }, [callServerApi, fetchFullServerDb, applyServerDb, pushLocalMutationsToServer, currentUser]);
 
   const syncFromRemoteConfig = syncFirebaseCloudData;
 
-  // Authoritative Server Sync (Initial hydration + Focus/Visibility refresh + SSE + Poll)
+  // Authoritative Server Sync (Initial hydration + Focus/Visibility lightweight version check + SSE + Poll)
   useEffect(() => {
     pushLocalMutationsToServer().then((mergeRes) => {
       if (!mergeRes) {
-        callServerApi('', 'GET').then((res) => {
+        fetchFullServerDb().then((res) => {
           if (res && res.success && res.db) {
-            applyServerDb(res.db);
+            applyServerDb(res.db, { force: true });
           }
         });
       }
@@ -1434,6 +1536,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const payload = JSON.parse(event.data);
           if (payload && payload.db) {
             applyServerDb(payload.db);
+          } else if (payload && payload.type === 'FORCE_REFRESH') {
+            fetchFullServerDb().then((res) => {
+              if (res && res.success && res.db) {
+                applyServerDb(res.db, { force: true });
+              }
+            });
+          } else if (payload && (payload.type === 'SYNC_SIGNAL' || payload.type === 'CONNECTED')) {
+            const remoteVer = Number(payload.version || 0);
+            const remoteRev = Number(payload.syncRevision || 0);
+            if (
+              lastServerVersionRef.current <= 0 ||
+              remoteVer > lastServerVersionRef.current ||
+              remoteRev > lastServerRevisionRef.current
+            ) {
+              fetchFullServerDb().then((res) => {
+                if (res && res.success && res.db) {
+                  applyServerDb(res.db);
+                }
+              });
+            }
           }
         } catch {
           // ignore heartbeat / ping
@@ -1450,22 +1572,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const handleVisibilityRefresh = () => {
       if (document.visibilityState === 'visible' && Date.now() - lastVisibilitySyncAt > 5000) {
         lastVisibilitySyncAt = Date.now();
-        callServerApi('', 'GET').then((res) => {
-          if (res && res.success && res.db) {
-            applyServerDb(res.db);
-          }
-        });
+        fetchLatestDbIfChanged();
       }
     };
     window.addEventListener('visibilitychange', handleVisibilityRefresh);
     window.addEventListener('focus', handleVisibilityRefresh);
 
     const pollInterval = setInterval(() => {
-      callServerApi('', 'GET').then((res) => {
-        if (res && res.success && res.db) {
-          applyServerDb(res.db);
-        }
-      });
+      fetchLatestDbIfChanged();
     }, 15000);
 
     return () => {
@@ -1476,7 +1590,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       window.removeEventListener('visibilitychange', handleVisibilityRefresh);
       window.removeEventListener('focus', handleVisibilityRefresh);
     };
-  }, [callServerApi, applyServerDb, pushLocalMutationsToServer]);
+  }, [fetchFullServerDb, fetchLatestDbIfChanged, applyServerDb, pushLocalMutationsToServer]);
 
   // Total Indicator Weight
   const totalIndicatorWeight = useMemo(() => {
@@ -2020,9 +2134,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-      // 2. Persist directly to single Cloud SQL PostgreSQL database (with sync log)
+      // 2. Persist directly to single Cloud SQL PostgreSQL database (lightweight fast response + sync log)
       onProgress?.(92, 'Menyimpan data tiket ke server Cloud SQL...');
-      const srvRes = await callServerApi(
+      let srvRes = await callServerApi(
         '/sync-tickets',
         'POST',
         {
@@ -2031,18 +2145,57 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           sheetUrl: targetUrl,
           sourceName: 'Google Sheet',
           syncedBy: currentUser?.name || currentUser?.username || 'QA',
+          lightweight: true,
         },
-        45000
+        60000
       );
 
+      // Verify actual Cloud SQL state if proxy dropped or timed out after commit
       if (!srvRes || !srvRes.success) {
+        if (srvRes?.networkError || (srvRes?.status && srvRes.status >= 500)) {
+          const verifyRes = await callServerApi('', 'GET', undefined, 20000);
+          const remoteCfg = verifyRes?.db?.sheetConfig;
+          if (
+            verifyRes?.success &&
+            remoteCfg?.status === 'success' &&
+            remoteCfg?.totalSyncedRows === merged.totalCount &&
+            (remoteCfg?.url === targetUrl || !targetUrl)
+          ) {
+            applyServerDb(verifyRes.db);
+            srvRes = { success: true, totalCount: remoteCfg.totalSyncedRows };
+          }
+        }
+      }
+
+      if (!srvRes || !srvRes.success) {
+        const detail = srvRes?.error ? ` (${srvRes.error})` : '';
         throw new Error(
-          `Data berhasil diambil dari Google Sheet (${merged.totalCount} baris), namun gagal tersimpan ke server Cloud SQL.`
+          `Data berhasil diambil dari Google Sheet (${merged.totalCount} baris), namun gagal tersimpan ke server Cloud SQL.${detail}`
         );
       }
 
       if (srvRes.db) {
         applyServerDb(srvRes.db);
+      } else {
+        if (typeof srvRes.version === 'number' && srvRes.version > lastServerVersionRef.current) {
+          lastServerVersionRef.current = srvRes.version;
+        }
+        if (srvRes.sheetConfig && typeof srvRes.sheetConfig === 'object') {
+          const confirmedCfg = srvRes.sheetConfig as GoogleSheetConfig;
+          if (Number(confirmedCfg.syncRevision || 0) > lastServerRevisionRef.current) {
+            lastServerRevisionRef.current = Number(confirmedCfg.syncRevision || 0);
+          }
+          latestSheetConfigRef.current = confirmedCfg;
+          setSheetConfig(confirmedCfg);
+          safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(confirmedCfg));
+        }
+        if (typeof srvRes.totalCount === 'number' && srvRes.totalCount !== merged.nextTickets.length) {
+          callServerApi('', 'GET').then((refreshRes) => {
+            if (refreshRes?.success && refreshRes?.db) {
+              applyServerDb(refreshRes.db);
+            }
+          });
+        }
       }
 
       onProgress?.(
@@ -2118,9 +2271,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFilters((prev) => ({ ...prev, periode: 'all' }));
       safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(newConfig));
 
-      // 2. Persist directly to single Cloud SQL PostgreSQL database (with sync log)
+      // 2. Persist directly to single Cloud SQL PostgreSQL database (lightweight fast response + sync log)
       onProgress?.(92, 'Menyimpan data tiket ke server Cloud SQL...');
-      const srvRes = await callServerApi(
+      let srvRes = await callServerApi(
         '/sync-tickets',
         'POST',
         {
@@ -2128,18 +2281,55 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           mode: 'use_data',
           sourceName: file.name || 'File Excel',
           syncedBy: currentUser?.name || currentUser?.username || 'QA',
+          lightweight: true,
         },
-        45000
+        60000
       );
 
       if (!srvRes || !srvRes.success) {
+        if (srvRes?.networkError || (srvRes?.status && srvRes.status >= 500)) {
+          const verifyRes = await callServerApi('', 'GET', undefined, 20000);
+          const remoteCfg = verifyRes?.db?.sheetConfig;
+          if (
+            verifyRes?.success &&
+            remoteCfg?.status === 'success' &&
+            remoteCfg?.totalSyncedRows === merged.totalCount
+          ) {
+            applyServerDb(verifyRes.db);
+            srvRes = { success: true, totalCount: remoteCfg.totalSyncedRows };
+          }
+        }
+      }
+
+      if (!srvRes || !srvRes.success) {
+        const detail = srvRes?.error ? ` (${srvRes.error})` : '';
         throw new Error(
-          `Data berhasil dibaca dari Excel (${merged.totalCount} baris), namun gagal tersimpan ke server Cloud SQL.`
+          `Data berhasil dibaca dari Excel (${merged.totalCount} baris), namun gagal tersimpan ke server Cloud SQL.${detail}`
         );
       }
 
       if (srvRes.db) {
         applyServerDb(srvRes.db);
+      } else {
+        if (typeof srvRes.version === 'number' && srvRes.version > lastServerVersionRef.current) {
+          lastServerVersionRef.current = srvRes.version;
+        }
+        if (srvRes.sheetConfig && typeof srvRes.sheetConfig === 'object') {
+          const confirmedCfg = srvRes.sheetConfig as GoogleSheetConfig;
+          if (Number(confirmedCfg.syncRevision || 0) > lastServerRevisionRef.current) {
+            lastServerRevisionRef.current = Number(confirmedCfg.syncRevision || 0);
+          }
+          latestSheetConfigRef.current = confirmedCfg;
+          setSheetConfig(confirmedCfg);
+          safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(confirmedCfg));
+        }
+        if (typeof srvRes.totalCount === 'number' && srvRes.totalCount !== merged.nextTickets.length) {
+          callServerApi('', 'GET').then((refreshRes) => {
+            if (refreshRes?.success && refreshRes?.db) {
+              applyServerDb(refreshRes.db);
+            }
+          });
+        }
       }
 
       onProgress?.(100, `Impor selesai! ${merged.totalCount} data tersimpan di server Cloud SQL.`);

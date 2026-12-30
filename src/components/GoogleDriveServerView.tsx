@@ -13,6 +13,10 @@ import {
   Clock,
   ShieldCheck,
   ArrowRight,
+  Trash2,
+  Loader2,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
 import { formatJakartaTime } from '../utils/dateUtils';
 
@@ -51,6 +55,8 @@ export const GoogleDriveServerView: React.FC = () => {
   const [logs, setLogs] = useState<SyncLogRow[]>([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SyncLogRow | null>(null);
+  const [deletingLogId, setDeletingLogId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ success: boolean; message: string } | null>(null);
 
   const loadSyncLogs = useCallback(async () => {
@@ -96,6 +102,39 @@ export const GoogleDriveServerView: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteLog = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeletingLogId(target.id);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/data/sync-logs/${target.id}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setNotice({
+          success: false,
+          message: json?.error || 'Gagal menghapus catatan riwayat sinkronisasi.',
+        });
+        return;
+      }
+      setLogs((prev) => prev.filter((item) => item.id !== target.id));
+      setDeleteTarget(null);
+      setNotice({
+        success: true,
+        message: 'Catatan riwayat sinkronisasi berhasil dihapus. Data tiket dan hasil sampling tetap aman.',
+      });
+    } catch {
+      setNotice({
+        success: false,
+        message: 'Terjadi kendala jaringan saat menghapus catatan riwayat sinkronisasi.',
+      });
+    } finally {
+      setDeletingLogId(null);
+    }
+  };
+
   const sampledCount = tickets.filter((t) => Boolean(t.sampled)).length;
 
   return (
@@ -125,10 +164,11 @@ export const GoogleDriveServerView: React.FC = () => {
               type="button"
               onClick={handleRefreshAll}
               disabled={isRefreshing}
+              title="Ambil data terbaru dari Cloud SQL dan samakan ke semua perangkat & pengguna aktif"
               className="px-4 py-2.5 bg-white text-teal-900 hover:bg-teal-50 disabled:opacity-60 rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition shadow-xs"
             >
               <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
-              Segarkan Data
+              {isRefreshing ? 'Menyinkronkan...' : 'Segarkan Data'}
             </button>
             {currentUser?.role === 'qa' && (
               <button
@@ -304,12 +344,13 @@ export const GoogleDriveServerView: React.FC = () => {
                 <th className="py-2.5 px-4 font-bold text-right">Baris Diproses</th>
                 <th className="py-2.5 px-4 font-bold text-right">Ditambahkan</th>
                 <th className="py-2.5 px-4 font-bold">Oleh</th>
+                <th className="py-2.5 px-4 font-bold text-center w-16">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-slate-400">
+                  <td colSpan={7} className="py-8 text-center text-slate-400">
                     Belum ada riwayat sinkronisasi yang tercatat.
                   </td>
                 </tr>
@@ -334,6 +375,22 @@ export const GoogleDriveServerView: React.FC = () => {
                     <td className="py-2.5 px-4 whitespace-nowrap text-slate-600">
                       {row.syncedBy || '-'}
                     </td>
+                    <td className="py-2.5 px-4 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(row)}
+                        disabled={deletingLogId === row.id}
+                        title="Hapus catatan riwayat"
+                        aria-label={`Hapus riwayat sinkronisasi ${row.sourceName}`}
+                        className="inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {deletingLogId === row.id ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-rose-500" />
+                        ) : (
+                          <Trash2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    </td>
                   </tr>
                 ))
               )}
@@ -341,6 +398,78 @@ export const GoogleDriveServerView: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {/* Delete Sync Log Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-50 text-rose-600">
+                  <AlertTriangle className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm font-bold text-slate-900">Hapus Riwayat Sinkronisasi</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deletingLogId !== null}
+                aria-label="Tutup dialog"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-600 leading-relaxed">
+              <p>
+                Apakah Anda yakin ingin menghapus catatan riwayat sinkronisasi berikut?
+              </p>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1 text-[11px]">
+                <div className="font-bold text-slate-800">{deleteTarget.sourceName}</div>
+                <div className="text-slate-500 font-mono">
+                  {formatJakartaTime(new Date(deleteTarget.createdAt))}
+                </div>
+                <div className="text-slate-600">
+                  {MODE_LABELS[deleteTarget.syncMode] || deleteTarget.syncMode} &middot;{' '}
+                  {deleteTarget.rowCount.toLocaleString('id-ID')} baris diproses
+                </div>
+              </div>
+              <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200/70 rounded-xl px-3 py-2">
+                Hanya catatan riwayat yang dihapus. Data tiket, hasil sampling, dan evaluasi tetap
+                aman tersimpan di Cloud SQL.
+              </p>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deletingLogId !== null}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50 transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteLog}
+                disabled={deletingLogId !== null}
+                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition"
+              >
+                {deletingLogId !== null ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Menghapus...
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Hapus Riwayat
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
