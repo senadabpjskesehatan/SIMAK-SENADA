@@ -3,48 +3,28 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
-import {
-  getServerDb,
-  syncTicketsInDb,
-  clearSyncedTicketsInDb,
-  deduplicateTicketsInDb,
-  ensureSampledTicketsFromEvaluations,
-  saveEvaluationInDb,
-  saveCalibrationInDb,
-  updateEvaluationInDb,
-  deleteEvaluationsByPeriodInDb,
-  resetEvaluationInDb,
-  updateIndicatorsInDb,
-  resetIndicatorsInDb,
-  updateUsersInDb,
-  clearAllDataInDb,
-  mergeLocalStateInDb,
-  setFirestoreWriteQuotaDateInDb,
-  setDriveServerMetadataInDb,
-  saveServerDb,
-  ServerDatabase,
-} from './src/serverDb';
-import { INITIAL_USERS } from './src/data/mockData';
-import {
-  deduplicateEvaluationsByTicketNumber,
-  deduplicateTicketsPrioritizingSampled,
-} from './src/utils/ticketDedupeUtils';
-import {
-  DRIVE_SERVER_FILE_NAMES,
-  DRIVE_SERVER_FOLDER_NAME,
-  DriveAuthExpiredError,
-  DriveMasterAccountMismatchError,
-  MASTER_DRIVE_EMAIL,
-  createDriveServerFolderAndFiles,
-  discoverDriveServer,
-  loadServerDbFromDrive,
-  saveServerDbToDrive,
-  trashDriveServerFolder,
-  verifyDriveMasterAccount,
-} from './src/services/googleDriveServer';
-import { DriveServerFileName } from './src/types';
-
 dotenv.config({ quiet: true });
+
+import {
+  ServerDatabase,
+  loadDbFromCloudSql,
+  syncTicketsInCloudSql,
+  clearSyncedTicketsInCloudSql,
+  deduplicateTicketsInCloudSql,
+  saveEvaluationInCloudSql,
+  saveCalibrationInCloudSql,
+  updateEvaluationInCloudSql,
+  deleteEvaluationsByPeriodInCloudSql,
+  resetEvaluationInCloudSql,
+  updateIndicatorsInCloudSql,
+  resetIndicatorsInCloudSql,
+  updateUsersInCloudSql,
+  fixMissingUsersInCloudSql,
+  clearAllDataInCloudSql,
+  mergeLocalStateInCloudSql,
+  syncFullStateInCloudSql,
+  getSheetSyncLogsFromCloudSql,
+} from './src/db/cloudSqlStore.ts';
 
 function getCliArg(name: string): string | undefined {
   const args = process.argv.slice(2);
@@ -623,7 +603,7 @@ app.all(['/api/proxy-drive', '/api/data/proxy-drive'], async (req, res) => {
 });
 
 // ==========================================
-// PERSISTENT SERVER DATABASE & MULTI-USER REALTIME SYNC (SSE)
+// PERSISTENT CLOUD SQL DATABASE & MULTI-USER REALTIME SYNC (SSE)
 // ==========================================
 
 // SSE Client Connections Manager for Real-Time Sync across all IPs, Tabs, and Devices
@@ -642,7 +622,7 @@ function broadcastDbUpdate(db: ServerDatabase) {
 }
 
 // 1. SSE Real-Time Event Stream
-app.get('/api/data/events', (_req, res) => {
+app.get('/api/data/events', async (_req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -652,11 +632,16 @@ app.get('/api/data/events', (_req, res) => {
   });
   res.write('\n');
 
-  // Send current server database immediately upon connecting
-  const currentDb = getServerDb();
-  res.write(`data: ${JSON.stringify({ type: 'INITIAL_STATE', db: currentDb, timestamp: Date.now() })}\n\n`);
-
   sseClients.push(res);
+
+  try {
+    const currentDb = await loadDbFromCloudSql();
+    res.write(
+      `data: ${JSON.stringify({ type: 'INITIAL_STATE', db: currentDb, timestamp: Date.now() })}\n\n`
+    );
+  } catch (err) {
+    console.error('Error loading initial SSE state from Cloud SQL:', err);
+  }
 
   // Heartbeat ping every 25 seconds to keep connection alive
   const heartbeat = setInterval(() => {
@@ -674,590 +659,345 @@ app.get('/api/data/events', (_req, res) => {
   });
 });
 
-// 2. GET Full Server Database
-app.get('/api/data', (_req, res) => {
+// 2. GET Full Server Database (Cloud SQL)
+app.get('/api/data', async (_req, res) => {
   try {
-    const db = getServerDb();
+    const db = await loadDbFromCloudSql();
     res.json({ success: true, db });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memuat basis data server' });
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memuat basis data server Cloud SQL.' });
   }
 });
 
-// 3. POST Sync Tickets (Gunakan Data / Tambah Data)
-app.post('/api/data/sync-tickets', (req, res) => {
+// 2b. GET Recent Google Sheet / Excel Sync Logs (Cloud SQL)
+app.get('/api/data/sync-logs', async (req, res) => {
   try {
-    const { tickets, mode, sheetUrl } = req.body;
-    if (!Array.isArray(tickets)) {
-      return res.status(400).json({ success: false, error: 'Data tiket tidak valid' });
-    }
-    const result = syncTicketsInDb(tickets, mode || 'use_data', sheetUrl);
-    const updatedDb = getServerDb();
-    broadcastDbUpdate(updatedDb);
-    res.json({ success: true, ...result, db: updatedDb });
+    const limitParam = Number(req.query?.limit || 30);
+    const logs = await getSheetSyncLogsFromCloudSql(
+      Number.isFinite(limitParam) ? limitParam : 30
+    );
+    res.json({ success: true, logs });
   } catch (err: any) {
-    console.error('Error sync-tickets in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menyinkronkan tiket di server' });
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memuat riwayat sinkronisasi.' });
   }
 });
 
-// 3b. POST Clear Synced Tickets (Hapus Sinkron)
-app.post('/api/data/clear-synced-tickets', (req, res) => {
+// 3. POST Sync Tickets (Gunakan Data / Tambah Data) -> Cloud SQL
+app.post('/api/data/sync-tickets', async (req, res) => {
   try {
-    const scope = req.body?.scope === 'unsampled_only' ? 'unsampled_only' : 'all_synced';
-    const result = clearSyncedTicketsInDb(scope);
+    const { tickets, mode, sheetUrl, sourceName, syncedBy } = req.body || {};
+    if (!Array.isArray(tickets)) {
+      return res.status(400).json({ success: false, error: 'Data tiket tidak valid.' });
+    }
+    const result = await syncTicketsInCloudSql(tickets, mode || 'use_data', sheetUrl, {
+      sourceName: typeof sourceName === 'string' ? sourceName : undefined,
+      syncedBy: typeof syncedBy === 'string' ? syncedBy : undefined,
+    });
     broadcastDbUpdate(result.db);
     res.json({ success: true, ...result });
   } catch (err: any) {
-    console.error('Error clear-synced-tickets in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menghapus data sinkronisasi di server' });
+    console.error('Error sync-tickets in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal menyinkronkan tiket di Cloud SQL.' });
   }
 });
 
-// 3c. POST Check & Deduplicate Existing Tickets (prioritizing sampled records)
-app.post('/api/data/deduplicate-tickets', (_req, res) => {
+// 3b. POST Clear Synced Tickets (Hapus Sinkron) -> Cloud SQL
+app.post('/api/data/clear-synced-tickets', async (req, res) => {
   try {
-    const result = deduplicateTicketsInDb();
+    const scope = req.body?.scope === 'unsampled_only' ? 'unsampled_only' : 'all_synced';
+    const syncedBy = typeof req.body?.syncedBy === 'string' ? req.body.syncedBy : undefined;
+    const result = await clearSyncedTicketsInCloudSql(scope, syncedBy);
+    broadcastDbUpdate(result.db);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error('Error clear-synced-tickets in Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal menghapus data sinkronisasi di Cloud SQL.',
+    });
+  }
+});
+
+// 3c. POST Check & Deduplicate Existing Tickets (prioritizing sampled records) -> Cloud SQL
+app.post('/api/data/deduplicate-tickets', async (_req, res) => {
+  try {
+    const result = await deduplicateTicketsInCloudSql();
     if (result.removedCount > 0) {
       broadcastDbUpdate(result.db);
     }
     res.json({ success: true, ...result });
   } catch (err: any) {
-    console.error('Error deduplicate-tickets in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memeriksa duplikat tiket di server' });
+    console.error('Error deduplicate-tickets in Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal memeriksa duplikat tiket di Cloud SQL.',
+    });
   }
 });
 
-// 4. POST Save Evaluation
-app.post('/api/data/evaluation', (req, res) => {
+// 4. POST Save Evaluation -> Cloud SQL
+app.post('/api/data/evaluation', async (req, res) => {
   try {
-    const { evaluation } = req.body;
+    const { evaluation } = req.body || {};
     if (!evaluation || !evaluation.id) {
-      return res.status(400).json({ success: false, error: 'Data evaluasi tidak valid' });
+      return res.status(400).json({ success: false, error: 'Data evaluasi tidak valid.' });
     }
-    const updatedDb = saveEvaluationInDb(evaluation);
+    const updatedDb = await saveEvaluationInCloudSql(evaluation);
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error save-evaluation in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menyimpan evaluasi di server' });
+    console.error('Error save-evaluation in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal menyimpan evaluasi di Cloud SQL.' });
   }
 });
 
-// 5. POST Fix Users (Sync missing users)
-app.post('/api/data/fix-users', (req, res) => {
+// 5. POST Fix Users (Sync missing default users) -> Cloud SQL
+app.post('/api/data/fix-users', async (_req, res) => {
   try {
-    const db = getServerDb();
-    const existingUsernames = new Set(db.users.map(u => u.username.toLowerCase()));
-    const newUsers = [...db.users];
-    let added = false;
-    for (const u of INITIAL_USERS) {
-      if (!existingUsernames.has(u.username.toLowerCase())) {
-        newUsers.push(u);
-        added = true;
-      }
+    const result = await fixMissingUsersInCloudSql();
+    if (result.added) {
+      broadcastDbUpdate(result.db);
     }
-    if (added) {
-      db.users = newUsers;
-      saveServerDb(db);
-      broadcastDbUpdate(db);
-    }
-    res.json({ success: true, message: added ? 'Users synchronized' : 'No changes' });
+    res.json({
+      success: true,
+      message: result.added ? 'Users synchronized' : 'No changes',
+      db: result.db,
+    });
   } catch (err: any) {
-    console.error('Error fix-users in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbaiki user' });
+    console.error('Error fix-users in Cloud SQL:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbaiki user.' });
   }
 });
 
-// 5. POST Save Calibration
-app.post('/api/data/calibration', (req, res) => {
+// 5b. POST Save Calibration -> Cloud SQL
+app.post('/api/data/calibration', async (req, res) => {
   try {
-    const { calibration } = req.body;
+    const { calibration } = req.body || {};
     if (!calibration || !calibration.id) {
-      return res.status(400).json({ success: false, error: 'Data kalibrasi tidak valid' });
+      return res.status(400).json({ success: false, error: 'Data kalibrasi tidak valid.' });
     }
-    const updatedDb = saveCalibrationInDb(calibration);
+    const updatedDb = await saveCalibrationInCloudSql(calibration);
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error save-calibration in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menyimpan kalibrasi di server' });
+    console.error('Error save-calibration in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal menyimpan kalibrasi di Cloud SQL.' });
   }
 });
 
-// 6. POST Update Evaluation (Petugas response / QA sanggahan)
-app.post('/api/data/update-evaluation', (req, res) => {
+// 6. POST Update Evaluation (Petugas response / QA sanggahan) -> Cloud SQL
+app.post('/api/data/update-evaluation', async (req, res) => {
   try {
-    const { evaluationId, updates } = req.body;
+    const { evaluationId, updates } = req.body || {};
     if (!evaluationId || !updates) {
-      return res.status(400).json({ success: false, error: 'Parameter update evaluasi tidak lengkap' });
+      return res
+        .status(400)
+        .json({ success: false, error: 'Parameter update evaluasi tidak lengkap.' });
     }
-    const updatedDb = updateEvaluationInDb(evaluationId, updates);
+    const updatedDb = await updateEvaluationInCloudSql(evaluationId, updates);
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error update-evaluation in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui evaluasi di server' });
+    console.error('Error update-evaluation in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memperbarui evaluasi di Cloud SQL.' });
   }
 });
 
-// 7. POST Delete Evaluations By Period
-app.post('/api/data/delete-evaluations', (req, res) => {
+// 7. POST Delete Evaluations By Period -> Cloud SQL
+app.post('/api/data/delete-evaluations', async (req, res) => {
   try {
-    const { period } = req.body;
-    const result = deleteEvaluationsByPeriodInDb(period || 'all');
+    const { period } = req.body || {};
+    const result = await deleteEvaluationsByPeriodInCloudSql(period || 'all');
     broadcastDbUpdate(result.db);
     res.json({ success: true, ...result });
   } catch (err: any) {
-    console.error('Error delete-evaluations in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menghapus evaluasi di server' });
+    console.error('Error delete-evaluations in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal menghapus evaluasi di Cloud SQL.' });
   }
 });
 
-// 7b. POST Reset Single Sampling Evaluation (returns ticket to unsampled across all users)
-app.post('/api/data/reset-evaluation', (req, res) => {
+// 7b. POST Reset Single Sampling Evaluation -> Cloud SQL
+app.post('/api/data/reset-evaluation', async (req, res) => {
   try {
     const { evaluationId } = req.body || {};
     if (!evaluationId || typeof evaluationId !== 'string') {
       return res.status(400).json({ success: false, message: 'ID evaluasi tidak valid.' });
     }
-    const result = resetEvaluationInDb(evaluationId);
+    const result = await resetEvaluationInCloudSql(evaluationId);
     if (!result.success) {
       return res.status(400).json(result);
     }
     broadcastDbUpdate(result.db);
     res.json(result);
   } catch (err: any) {
-    console.error('Error reset-evaluation in server:', err);
-    res.status(500).json({ success: false, message: err?.message || 'Gagal mereset hasil sampling di server.' });
+    console.error('Error reset-evaluation in Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      message: err?.message || 'Gagal mereset hasil sampling di Cloud SQL.',
+    });
   }
 });
 
-// 8. POST Update Indicators
-app.post('/api/data/indicators', (req, res) => {
+// 8. POST Update Indicators -> Cloud SQL
+app.post('/api/data/indicators', async (req, res) => {
   try {
-    const { indicators } = req.body;
+    const { indicators } = req.body || {};
     if (!Array.isArray(indicators)) {
-      return res.status(400).json({ success: false, error: 'Data indikator tidak valid' });
+      return res.status(400).json({ success: false, error: 'Data indikator tidak valid.' });
     }
-    const updatedDb = updateIndicatorsInDb(indicators);
+    const updatedDb = await updateIndicatorsInCloudSql(indicators);
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error update-indicators in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui indikator di server' });
+    console.error('Error update-indicators in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memperbarui indikator di Cloud SQL.' });
   }
 });
 
-// 9. POST Reset Indicators
-app.post('/api/data/reset-indicators', (_req, res) => {
+// 9. POST Reset Indicators -> Cloud SQL
+app.post('/api/data/reset-indicators', async (_req, res) => {
   try {
-    const updatedDb = resetIndicatorsInDb();
+    const updatedDb = await resetIndicatorsInCloudSql();
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error reset-indicators in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal mereset indikator di server' });
+    console.error('Error reset-indicators in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal mereset indikator di Cloud SQL.' });
   }
 });
 
-// 10. POST Update Users
-app.post('/api/data/users', (req, res) => {
+// 10. POST Update Users -> Cloud SQL
+app.post('/api/data/users', async (req, res) => {
   try {
-    const { users } = req.body;
+    const { users } = req.body || {};
     if (!Array.isArray(users)) {
-      return res.status(400).json({ success: false, error: 'Data user tidak valid' });
+      return res.status(400).json({ success: false, error: 'Data user tidak valid.' });
     }
-    const updatedDb = updateUsersInDb(users);
+    const updatedDb = await updateUsersInCloudSql(users);
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error update-users in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui user di server' });
+    console.error('Error update-users in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal memperbarui user di Cloud SQL.' });
   }
 });
 
-// 11. POST Clear All Data
-app.post('/api/data/clear-all', (_req, res) => {
+// 11. POST Clear All Data -> Cloud SQL
+app.post('/api/data/clear-all', async (_req, res) => {
   try {
-    const updatedDb = clearAllDataInDb();
+    const updatedDb = await clearAllDataInCloudSql();
     broadcastDbUpdate(updatedDb);
     res.json({ success: true, db: updatedDb });
   } catch (err: any) {
-    console.error('Error clear-all in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal mereset semua data di server' });
+    console.error('Error clear-all in Cloud SQL:', err);
+    res
+      .status(500)
+      .json({ success: false, error: err?.message || 'Gagal mereset semua data di Cloud SQL.' });
   }
 });
 
-// 12. POST Push / Merge Full State
-app.post('/api/data/sync-state', (req, res) => {
+// 12. POST Push / Merge Full State -> Cloud SQL
+app.post('/api/data/sync-state', async (req, res) => {
   try {
     const body = req.body || {};
     const state =
       body.state && typeof body.state === 'object'
         ? body.state
-        : body.evaluations || body.tickets || body.users || body.indicators || body.calibrations || body.sheetConfig
+        : body.evaluations ||
+            body.tickets ||
+            body.users ||
+            body.indicators ||
+            body.calibrations ||
+            body.sheetConfig
           ? body
           : null;
-    const current = getServerDb();
-    if (state && typeof state === 'object') {
-      const sanitizedState = Object.fromEntries(
-        Object.entries(state).filter(([, v]) => v !== undefined)
-      ) as Partial<ServerDatabase>;
-      const replaceFromDrive = Boolean(body.replaceFromDrive);
-      const isClearingAll =
-        sanitizedState.sheetConfig?.status === 'cleared' &&
-        Array.isArray(sanitizedState.tickets) &&
-        sanitizedState.tickets.length === 0 &&
-        Array.isArray(sanitizedState.evaluations) &&
-        sanitizedState.evaluations.length === 0;
-      const isExplicitTicketReplace =
-        replaceFromDrive || isClearingAll || sanitizedState.sheetConfig?.syncMode === 'use_data';
 
-      const merged: ServerDatabase = {
-        ...current,
-        ...sanitizedState,
-        version: (current.version || 0) + 1,
-        lastUpdated: new Date().toISOString(),
-      };
-      const deletedSet = new Set<string>(merged.deletedEvaluationIds || []);
-      const combinedEvals = isClearingAll
-        ? []
-        : replaceFromDrive && Array.isArray(sanitizedState.evaluations)
-          ? sanitizedState.evaluations
-          : Array.isArray(sanitizedState.evaluations)
-            ? [...(current.evaluations || []), ...sanitizedState.evaluations]
-            : current.evaluations || [];
-      const evalDedupe = deduplicateEvaluationsByTicketNumber(combinedEvals, deletedSet);
-      const preservedCurrentSampled =
-        !isClearingAll && !replaceFromDrive
-          ? (current.tickets || []).filter((t) => Boolean(t.sampled))
-          : [];
-      const combinedTickets = isClearingAll
-        ? []
-        : replaceFromDrive && Array.isArray(sanitizedState.tickets)
-          ? sanitizedState.tickets
-          : isExplicitTicketReplace
-            ? [...(sanitizedState.tickets || []), ...preservedCurrentSampled]
-            : Array.isArray(sanitizedState.tickets)
-              ? [...(current.tickets || []), ...sanitizedState.tickets]
-              : current.tickets || [];
-      const ticketDedupe = deduplicateTicketsPrioritizingSampled(
-        combinedTickets,
-        evalDedupe.evaluations,
-        deletedSet
-      );
-      merged.evaluations = evalDedupe.evaluations;
-      merged.tickets = isClearingAll
-        ? []
-        : ensureSampledTicketsFromEvaluations(
-            ticketDedupe.tickets,
-            evalDedupe.evaluations,
-            deletedSet
-          );
-      if (merged.sheetConfig) {
-        merged.sheetConfig = {
-          ...merged.sheetConfig,
-          totalSyncedRows: merged.tickets.length,
-          totalEvaluations: merged.evaluations.length,
-          totalCalibrations: merged.calibrations.length,
-          syncRevision: Number(merged.sheetConfig.syncRevision || 0) || Date.now(),
-        };
-      }
-      saveServerDb(merged);
-      broadcastDbUpdate(merged);
-      return res.json({ success: true, db: merged });
+    if (state && typeof state === 'object') {
+      const updatedDb = await syncFullStateInCloudSql(state, {
+        replaceTickets: Boolean(body.replaceTickets),
+      });
+      broadcastDbUpdate(updatedDb);
+      return res.json({ success: true, db: updatedDb });
     }
+
+    const current = await loadDbFromCloudSql();
     res.json({ success: true, db: current });
   } catch (err: any) {
-    console.error('Error sync-state in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal sinkronisasi state di server' });
+    console.error('Error sync-state in Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal sinkronisasi state di Cloud SQL.',
+    });
   }
 });
 
-// 13. POST Merge Local QA/Device Changes (used when Firebase quota is exceeded or reconnecting)
-app.post('/api/data/merge-local', (req, res) => {
+// 13. POST Merge Local QA/Device Changes -> Cloud SQL
+app.post('/api/data/merge-local', async (req, res) => {
   try {
     const body = req.body || {};
-    const result = mergeLocalStateInDb({
+    const result = await mergeLocalStateInCloudSql({
       evaluations: Array.isArray(body.evaluations) ? body.evaluations : [],
       calibrations: Array.isArray(body.calibrations) ? body.calibrations : [],
-      deletedEvaluationIds: Array.isArray(body.deletedEvaluationIds) ? body.deletedEvaluationIds : [],
+      deletedEvaluationIds: Array.isArray(body.deletedEvaluationIds)
+        ? body.deletedEvaluationIds
+        : [],
     });
     broadcastDbUpdate(result.db);
     res.json({ success: true, ...result });
   } catch (err: any) {
-    console.error('Error merge-local in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menggabungkan data lokal QA ke server' });
+    console.error('Error merge-local in Cloud SQL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Gagal menggabungkan data lokal QA ke Cloud SQL.',
+    });
   }
 });
 
-// 14. POST Persist or Clear Firestore Daily Write Quota Status
-app.post('/api/data/quota-status', (req, res) => {
+// Legacy quota-status / drive-metadata compatibility endpoints (retired — Cloud SQL is single source of truth)
+app.post('/api/data/quota-status', async (_req, res) => {
   try {
-    const body = req.body || {};
-    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : null;
-    const db = setFirestoreWriteQuotaDateInDb(date);
-    broadcastDbUpdate(db);
-    res.json({ success: true, firestoreWriteQuotaDate: db.firestoreWriteQuotaDate || null, db });
+    const db = await loadDbFromCloudSql();
+    res.json({ success: true, firestoreWriteQuotaDate: null, db });
   } catch (err: any) {
-    console.error('Error updating quota-status in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui status kuota server' });
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memuat status server.' });
   }
 });
 
-// 15. POST Persist Non-Secret Google Drive Server Metadata
-app.post('/api/data/drive-metadata', (req, res) => {
-  try {
-    const metadata = req.body?.driveServer ?? null;
-    const db = setDriveServerMetadataInDb(metadata);
-    broadcastDbUpdate(db);
-    res.json({ success: true, driveServer: db.driveServer || null, db });
-  } catch (err: any) {
-    console.error('Error updating drive-metadata in server:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Gagal menyimpan metadata Google Drive server' });
-  }
+app.post('/api/data/drive-metadata', (_req, res) => {
+  res.status(410).json({
+    success: false,
+    error: 'Penyimpanan Google Drive telah dinonaktifkan. Seluruh data kini tersimpan terpusat di Cloud SQL.',
+  });
 });
 
 // ==========================================
-// CENTRALIZED GOOGLE DRIVE SERVER RELAY (Locked to alexandernorpa@gmail.com)
-// Other users & devices across any IP/public network automatically sync via /api/data & SSE.
+// LEGACY GOOGLE DRIVE RELAY ROUTES (Retired — replaced by centralized Cloud SQL)
 // ==========================================
-
-async function authenticateMasterDriveRequest(
-  req: express.Request,
-  res: express.Response
-): Promise<{ token: string; email: string } | null> {
-  const authHeader = String(req.headers.authorization || '').trim();
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  const token = match?.[1]?.trim();
-  if (!token) {
-    res.status(401).json({
-      success: false,
-      code: 'DRIVE_TOKEN_MISSING',
-      error: `Token Google Drive tidak ditemukan. Silakan masuk menggunakan akun pusat ${MASTER_DRIVE_EMAIL}.`,
-    });
-    return null;
-  }
-
-  try {
-    const verified = await verifyDriveMasterAccount(token);
-    return { token, email: verified.email };
-  } catch (err: any) {
-    if (err instanceof DriveAuthExpiredError) {
-      res.status(401).json({
-        success: false,
-        code: 'DRIVE_TOKEN_EXPIRED',
-        error: err.message,
-      });
-      return null;
-    }
-    if (err instanceof DriveMasterAccountMismatchError) {
-      res.status(403).json({
-        success: false,
-        code: 'FORBIDDEN_EMAIL',
-        error: `${err.message} User lain tidak perlu sinkron Gmail karena seluruh data otomatis diakses melalui server aplikasi.`,
-      });
-      return null;
-    }
-    res.status(502).json({
-      success: false,
-      error: err?.message || 'Gagal memverifikasi sesi Google Drive.',
-    });
-    return null;
-  }
-}
-
-function handleDriveRouteError(res: express.Response, err: any, fallback: string) {
-  if (err instanceof DriveAuthExpiredError) {
-    return res.status(401).json({ success: false, code: 'DRIVE_TOKEN_EXPIRED', error: err.message });
-  }
-  if (err instanceof DriveMasterAccountMismatchError) {
-    return res.status(403).json({ success: false, code: 'FORBIDDEN_EMAIL', error: err.message });
-  }
-  return res.status(500).json({ success: false, error: err?.message || fallback });
-}
-
-app.post('/api/drive/discover', async (req, res) => {
-  const auth = await authenticateMasterDriveRequest(req, res);
-  if (!auth) return;
-  try {
-    const discovery = await discoverDriveServer(auth.token);
-    res.json({ success: true, email: auth.email, discovery, db: getServerDb() });
-  } catch (err: any) {
-    console.error('Error /api/drive/discover:', err);
-    handleDriveRouteError(res, err, 'Gagal memeriksa folder server Google Drive.');
-  }
-});
-
-app.post('/api/drive/sync', async (req, res) => {
-  const auth = await authenticateMasterDriveRequest(req, res);
-  if (!auth) return;
-  try {
-    const mode = req.body?.mode === 'create' ? 'create' : 'sync';
-    const rawTargets = Array.isArray(req.body?.targetFiles) ? req.body.targetFiles : [...DRIVE_SERVER_FILE_NAMES];
-    const targetFiles = rawTargets.filter((f: unknown): f is DriveServerFileName =>
-      DRIVE_SERVER_FILE_NAMES.includes(f as DriveServerFileName)
-    );
-    const effectiveTargets: DriveServerFileName[] =
-      targetFiles.length > 0 ? targetFiles : [...DRIVE_SERVER_FILE_NAMES];
-
-    const db = getServerDb();
-    const nextVersion = (db.version || 0) + 1;
-    const snapshot = {
-      version: nextVersion,
-      lastUpdated: db.lastUpdated,
-      users: db.users,
-      indicators: db.indicators,
-      tickets: db.tickets,
-      evaluations: db.evaluations,
-      calibrations: db.calibrations,
-      sheetConfig: db.sheetConfig,
-      deletedEvaluationIds: db.deletedEvaluationIds || [],
-    };
-
-    const currentDiscovery = await discoverDriveServer(auth.token);
-    const result =
-      mode === 'create' || !currentDiscovery.folder
-        ? await createDriveServerFolderAndFiles(
-            auth.token,
-            snapshot,
-            auth.email,
-            currentDiscovery.folder,
-            currentDiscovery.files,
-            nextVersion
-          )
-        : await saveServerDbToDrive(
-            auth.token,
-            currentDiscovery,
-            snapshot,
-            effectiveTargets,
-            auth.email,
-            nextVersion
-          );
-
-    db.driveServer = {
-      ...result.metadata,
-      accountEmail: auth.email,
-      syncedServerVersion: nextVersion,
-    };
-    saveServerDb(db);
-    broadcastDbUpdate(db);
-
-    res.json({
-      success: true,
-      email: auth.email,
-      discovery: result.discovery,
-      metadata: db.driveServer,
-      db,
-    });
-  } catch (err: any) {
-    console.error('Error /api/drive/sync:', err);
-    handleDriveRouteError(res, err, 'Gagal menyimpan data server ke Google Drive.');
-  }
-});
-
-app.post('/api/drive/load', async (req, res) => {
-  const auth = await authenticateMasterDriveRequest(req, res);
-  if (!auth) return;
-  try {
-    const discovery = await discoverDriveServer(auth.token);
-    if (!discovery.folder) {
-      return res.status(404).json({
-        success: false,
-        error: `Folder "${DRIVE_SERVER_FOLDER_NAME}" belum ditemukan di Google Drive ${auth.email}.`,
-      });
-    }
-
-    const current = getServerDb();
-    const nextVersion = (current.version || 0) + 1;
-    const { db: loaded, metadata } = await loadServerDbFromDrive(
-      auth.token,
-      discovery,
-      auth.email,
-      nextVersion
-    );
-
-    const deletedSet = new Set<string>(loaded.deletedEvaluationIds || []);
-    const evalDedupe = deduplicateEvaluationsByTicketNumber(loaded.evaluations || [], deletedSet);
-    const ticketDedupe = deduplicateTicketsPrioritizingSampled(
-      loaded.tickets || [],
-      evalDedupe.evaluations,
-      deletedSet
-    );
-    const finalTickets = ensureSampledTicketsFromEvaluations(
-      ticketDedupe.tickets,
-      evalDedupe.evaluations,
-      deletedSet
-    );
-
-    const merged: ServerDatabase = {
-      ...current,
-      version: current.version || 0,
-      lastUpdated: loaded.lastUpdated || current.lastUpdated,
-      users: Array.isArray(loaded.users) && loaded.users.length > 0 ? loaded.users : current.users,
-      indicators:
-        Array.isArray(loaded.indicators) && loaded.indicators.length > 0
-          ? loaded.indicators
-          : current.indicators,
-      tickets: finalTickets,
-      evaluations: evalDedupe.evaluations,
-      calibrations: Array.isArray(loaded.calibrations) ? loaded.calibrations : [],
-      deletedEvaluationIds: Array.from(deletedSet),
-      sheetConfig: {
-        ...(loaded.sheetConfig || current.sheetConfig),
-        url: loaded.sheetConfig?.url ?? null,
-        totalSyncedRows: finalTickets.length,
-        totalEvaluations: evalDedupe.evaluations.length,
-        totalCalibrations: Array.isArray(loaded.calibrations) ? loaded.calibrations.length : 0,
-        syncRevision: Date.now(),
-      },
-      driveServer: {
-        ...metadata,
-        accountEmail: auth.email,
-        syncedServerVersion: nextVersion,
-      },
-    };
-
-    saveServerDb(merged);
-    broadcastDbUpdate(merged);
-
-    res.json({
-      success: true,
-      email: auth.email,
-      discovery,
-      metadata: merged.driveServer,
-      db: merged,
-    });
-  } catch (err: any) {
-    console.error('Error /api/drive/load:', err);
-    handleDriveRouteError(res, err, 'Gagal memuat data server dari Google Drive.');
-  }
-});
-
-app.post('/api/drive/delete', async (req, res) => {
-  const auth = await authenticateMasterDriveRequest(req, res);
-  if (!auth) return;
-  try {
-    const discovery = await discoverDriveServer(auth.token);
-    if (discovery.folder?.id) {
-      await trashDriveServerFolder(auth.token, discovery.folder.id);
-    }
-    const db = getServerDb();
-    delete db.driveServer;
-    saveServerDb(db);
-    broadcastDbUpdate(db);
-
-    res.json({
-      success: true,
-      email: auth.email,
-      discovery: { folder: null, files: {}, allFiles: [] },
-      db,
-    });
-  } catch (err: any) {
-    console.error('Error /api/drive/delete:', err);
-    handleDriveRouteError(res, err, 'Gagal menghapus folder server Google Drive.');
-  }
+app.all(['/api/drive/discover', '/api/drive/sync', '/api/drive/load', '/api/drive/delete'], (_req, res) => {
+  res.status(410).json({
+    success: false,
+    error: 'Penyimpanan Google Drive telah dipindahkan ke satu server Cloud SQL terpusat.',
+  });
 });
 
 // Mount Vite in development or serve static in production

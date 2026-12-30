@@ -18,7 +18,6 @@ import { CalibrationView } from './components/CalibrationView';
 import { UserManagementView } from './components/UserManagementView';
 import { LoginView } from './components/LoginView';
 import { GoogleDriveServerView } from './components/GoogleDriveServerView';
-import { GoogleDriveConfirmModal } from './components/GoogleDriveConfirmModal';
 import { UserRole } from './types';
 
 function MainContent() {
@@ -74,7 +73,7 @@ function MainContent() {
             <span>Sistem Sampling Mutu Jawaban Petugas & Penanganan Pengaduan</span>
           </div>
           <div className="text-[11px] text-slate-400">
-            Hak Cipta © 2025 Biro Penjaminan Mutu & Kepesertaan. Terintegrasi AI & Server Google Drive.
+            Hak Cipta © 2025 Biro Penjaminan Mutu & Kepesertaan. Terintegrasi AI &amp; Server Cloud SQL.
           </div>
         </div>
       </footer>
@@ -84,9 +83,6 @@ function MainContent() {
         isOpen={isLoginModalOpen}
         onClose={() => setIsLoginModalOpen(false)}
       />
-
-      {/* Global Google Drive Confirmation Modal */}
-      <GoogleDriveConfirmModal />
     </div>
   );
 }

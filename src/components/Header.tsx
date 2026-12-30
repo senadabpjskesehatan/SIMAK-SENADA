@@ -24,7 +24,7 @@ import {
   X,
   Lock,
   Clock,
-  HardDrive,
+  Database,
 } from 'lucide-react';
 import { UserRole } from '../types';
 import { ChangePasswordModal } from './ChangePasswordModal';
@@ -43,10 +43,6 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
     setActiveTab,
     pendingPetugasCount,
     pendingQaRebuttalCount,
-    drivePendingSync,
-    isDriveTokenReady,
-    driveDiscovery,
-    driveServerMeta,
   } = useApp();
 
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
@@ -140,19 +136,10 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLoginModal }) => {
     },
     {
       id: 'google-drive',
-      label: 'Server Google Drive',
-      icon: HardDrive,
+      label: 'Server Cloud SQL',
+      icon: Database,
       roles: ['qa', 'admin'],
-      badge:
-        currentUser.role === 'admin' && drivePendingSync
-          ? '!'
-          : driveServerMeta?.folderId || (isDriveTokenReady && driveDiscovery?.folder)
-            ? 'OK'
-            : null,
-      badgeColor:
-        currentUser.role === 'admin' && drivePendingSync
-          ? 'bg-amber-500 text-white'
-          : 'bg-emerald-600 text-white',
+      badge: null,
     },
     {
       id: 'users-management',

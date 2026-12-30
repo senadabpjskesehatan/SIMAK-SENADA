@@ -70,7 +70,14 @@ async function parseDriveError(res: Response, fallback: string): Promise<string>
     const text = await res.text();
     if (!text) return fallback;
     const json = JSON.parse(text);
-    return json?.error?.message || fallback;
+    const msg = String(json?.error?.message || fallback);
+    if (
+      msg.toLowerCase().includes('insufficient authentication scopes') ||
+      msg.toLowerCase().includes('insufficient permission')
+    ) {
+      return 'Izin akses Google Drive belum lengkap atau belum dicentang saat login. Silakan putuskan koneksi lalu klik Hubungkan kembali dan pastikan izin Google Drive dicentang.';
+    }
+    return msg;
   } catch {
     return fallback;
   }
@@ -92,21 +99,71 @@ export async function verifyDriveMasterAccount(accessToken: string): Promise<{
   email: string;
   displayName?: string;
 }> {
-  const res = await driveFetch(
-    'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
-    accessToken
+  let email = '';
+  let displayName: string | undefined;
+  let grantedScopes = '';
+
+  // 1. Check tokeninfo first to validate token, expiry, email, and granted scopes without needing broad Drive scopes
+  const tokenInfoRes = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
   );
-  if (!res.ok) {
-    throw new Error(await parseDriveError(res, 'Gagal memverifikasi akun Google Drive.'));
+  if (tokenInfoRes.status === 400 || tokenInfoRes.status === 401) {
+    throw new DriveAuthExpiredError();
   }
-  const data = await res.json();
-  const email = String(data?.user?.emailAddress || '').trim().toLowerCase();
-  if (!email || email !== MASTER_DRIVE_EMAIL) {
-    throw new DriveMasterAccountMismatchError(email || undefined);
+  if (tokenInfoRes.ok) {
+    const info = await tokenInfoRes.json();
+    if (info?.error) {
+      throw new DriveAuthExpiredError();
+    }
+    if (info?.email && String(info.email_verified) !== 'false') {
+      email = String(info.email).trim().toLowerCase();
+    }
+    grantedScopes = String(info?.scope || '');
   }
+
+  // 2. Fallback / enrich displayName via OIDC userinfo endpoint (works with standard openid/email/profile scopes)
+  if (!email || !displayName) {
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (userInfoRes.status === 401) {
+      throw new DriveAuthExpiredError();
+    }
+    if (userInfoRes.ok) {
+      const profile = await userInfoRes.json();
+      if (!email && profile?.email) {
+        email = String(profile.email).trim().toLowerCase();
+      }
+      if (!displayName && profile?.name) {
+        displayName = String(profile.name).trim();
+      }
+    }
+  }
+
+  if (!email) {
+    throw new Error(
+      'Gagal memverifikasi email akun Google. Pastikan izin profil/email dan Google Drive dicentang saat login.'
+    );
+  }
+  if (email !== MASTER_DRIVE_EMAIL) {
+    throw new DriveMasterAccountMismatchError(email);
+  }
+
+  if (grantedScopes) {
+    const scopeSet = new Set(grantedScopes.split(/\s+/).filter(Boolean));
+    const hasDriveScope =
+      scopeSet.has('https://www.googleapis.com/auth/drive.file') ||
+      scopeSet.has('https://www.googleapis.com/auth/drive');
+    if (!hasDriveScope) {
+      throw new Error(
+        'Izin akses Google Drive belum dicentang saat login. Silakan klik Hubungkan kembali lalu centang izin Google Drive.'
+      );
+    }
+  }
+
   return {
     email,
-    displayName: data?.user?.displayName || undefined,
+    displayName,
   };
 }
 
