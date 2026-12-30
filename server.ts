@@ -1,5 +1,4 @@
 import http from 'http';
-import zlib from 'zlib';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -66,6 +65,15 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Prevent browsers/proxies from returning stale cached API JSON or empty 304 bodies
+app.use('/api/data', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+app.set('etag', false);
 
 // Initialize GoogleGenAI server-side
 const apiKey = process.env.GEMINI_API_KEY;
@@ -655,27 +663,6 @@ function broadcastForceRefresh(info: {
   return sseClients.length;
 }
 
-function sendJsonMaybeGzip(req: express.Request, res: express.Response, payload: unknown) {
-  const json = JSON.stringify(payload);
-  const acceptEncoding = String(req.headers['accept-encoding'] || '');
-  if (json.length > 16384 && acceptEncoding.includes('gzip')) {
-    zlib.gzip(json, (err, compressed) => {
-      if (err) {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.send(json);
-        return;
-      }
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.send(compressed);
-    });
-    return;
-  }
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.send(json);
-}
-
 // 1. SSE Real-Time Event Stream (lightweight handshake — never triggers full 1.2MB DB dump per reconnect)
 app.get('/api/data/events', async (_req, res) => {
   res.writeHead(200, {
@@ -726,11 +713,11 @@ app.get('/api/data/version', async (_req, res) => {
   }
 });
 
-// 2. GET Full Server Database (Cloud SQL, gzipped when supported)
-app.get('/api/data', async (req, res) => {
+// 2. GET Full Server Database (Cloud SQL)
+app.get('/api/data', async (_req, res) => {
   try {
     const db = await loadDbFromCloudSql();
-    sendJsonMaybeGzip(req, res, { success: true, db });
+    res.json({ success: true, db });
   } catch (err: any) {
     res
       .status(500)
@@ -751,7 +738,7 @@ app.post('/api/data/broadcast-refresh', async (req, res) => {
       lastUpdated: db.lastUpdated,
       triggeredBy,
     });
-    sendJsonMaybeGzip(req, res, {
+    res.json({
       success: true,
       version: db.version,
       syncRevision,

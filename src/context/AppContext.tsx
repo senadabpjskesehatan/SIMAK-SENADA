@@ -55,101 +55,46 @@ const LOCAL_EVAL_UPSERTS_KEY = 'senada_local_eval_upserts_v1';
 const LOCAL_EVAL_DELETES_KEY = 'senada_local_eval_deletes_v1';
 const LOCAL_CAL_UPSERTS_KEY = 'senada_local_cal_upserts_v1';
 
-const firestoreQuotaExceededGlobal = false;
+const LEGACY_LOCAL_DATA_KEYS = [
+  'senada_firestore_write_quota_date_v1',
+  'senada_local_eval_upserts_v1',
+  'senada_local_eval_deletes_v1',
+  'senada_local_cal_upserts_v1',
+  'senada_users_list_v11_persistent',
+  'senada_indicators_v11_persistent',
+  'senada_tickets_v11_persistent',
+  'senada_evaluations_v11_persistent',
+  'senada_calibrations_v11_persistent',
+  'senada_sheet_v11_persistent',
+  'senada_sync_rev_v11',
+  'senada_data_schema_version',
+  'senada_user_session_v11',
+];
 
-export const notifyQuotaExceeded = (_exceeded = false, _syncToServer = false) => {
+// Purge any legacy browser-local application data caches so every device/IP reads only from Cloud SQL
+if (typeof window !== 'undefined' && window.localStorage) {
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(QUOTA_DATE_KEY);
+    for (const key of LEGACY_LOCAL_DATA_KEYS) {
+      window.localStorage.removeItem(key);
     }
   } catch {
-    // ignore storage errors
+    // ignore storage access errors
   }
+}
+
+export const notifyQuotaExceeded = (_exceeded = false, _syncToServer = false) => {
+  // No-op: centralized Cloud SQL storage has no browser-local quota state
 };
 
 export const isQuotaError = (_err: any): boolean => false;
 
-const readLocalJson = <T,>(key: string, fallback: T): T => {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return fallback;
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-};
-
-const writeLocalJson = (key: string, value: unknown): void => {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // ignore storage quota errors
-  }
-};
-
-const recordLocalEvalUpsert = (ev: SamplingEvaluation) => {
-  if (!ev?.id) return;
-  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-  upserts[ev.id] = ev;
-  writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
-  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
-  if (deletes.includes(ev.id)) {
-    writeLocalJson(LOCAL_EVAL_DELETES_KEY, deletes.filter((id) => id !== ev.id));
-  }
-};
-
-const recordLocalEvalUpsertsBatch = (evalList: SamplingEvaluation[]) => {
-  if (!evalList || evalList.length === 0) return;
-  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-  const newIds = new Set<string>();
-  for (const ev of evalList) {
-    if (!ev?.id) continue;
-    upserts[ev.id] = ev;
-    newIds.add(ev.id);
-  }
-  writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
-  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
-  if (deletes.some((id) => newIds.has(id))) {
-    writeLocalJson(LOCAL_EVAL_DELETES_KEY, deletes.filter((id) => !newIds.has(id)));
-  }
-};
-
-const clearLocalEvalUpsertsBatch = (evalIds: string[]) => {
-  if (!evalIds || evalIds.length === 0) return;
-  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-  let changed = false;
-  for (const id of evalIds) {
-    if (upserts[id]) {
-      delete upserts[id];
-      changed = true;
-    }
-  }
-  if (changed) {
-    writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
-  }
-};
-
-const recordLocalEvalDelete = (evalId: string) => {
-  if (!evalId) return;
-  const upserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-  if (upserts[evalId]) {
-    delete upserts[evalId];
-    writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, upserts);
-  }
-  const deletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
-  if (!deletes.includes(evalId)) {
-    writeLocalJson(LOCAL_EVAL_DELETES_KEY, [...deletes, evalId]);
-  }
-};
-
-const recordLocalCalUpsert = (cal: CalibrationRecord) => {
-  if (!cal?.id) return;
-  const upserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
-  upserts[cal.id] = cal;
-  writeLocalJson(LOCAL_CAL_UPSERTS_KEY, upserts);
-};
+const readLocalJson = <T,>(_key: string, fallback: T): T => fallback;
+const writeLocalJson = (_key: string, _value: unknown): void => {};
+const recordLocalEvalUpsert = (_ev: SamplingEvaluation) => {};
+const recordLocalEvalUpsertsBatch = (_evalList: SamplingEvaluation[]) => {};
+const clearLocalEvalUpsertsBatch = (_evalIds: string[]) => {};
+const recordLocalEvalDelete = (_evalId: string) => {};
+const recordLocalCalUpsert = (_cal: CalibrationRecord) => {};
 
 const pickMoreProgressedEvaluation = (a: SamplingEvaluation, b: SamplingEvaluation): SamplingEvaluation => {
   const rank: Record<string, number> = {
@@ -163,36 +108,15 @@ const pickMoreProgressedEvaluation = (a: SamplingEvaluation, b: SamplingEvaluati
   return scoreB >= scoreA ? b : a;
 };
 
+// Cloud SQL is the single authoritative source of truth — deduplicate only within the server snapshot
 const mergeEvaluationsWithLocal = (
   incomingList: SamplingEvaluation[],
-  currentLocalList: SamplingEvaluation[] = [],
-  includeCurrentLocalWhenQuotaExceeded = firestoreQuotaExceededGlobal
+  _currentLocalList: SamplingEvaluation[] = [],
+  _includeCurrentLocalWhenQuotaExceeded = false
 ): SamplingEvaluation[] => {
-  const localUpserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
-
-  const byId = new Map<string, SamplingEvaluation>();
-  for (const ev of incomingList) {
-    if (!ev?.id || localDeletes.has(ev.id)) continue;
-    byId.set(ev.id, ev);
-  }
-
-  if (includeCurrentLocalWhenQuotaExceeded) {
-    for (const ev of currentLocalList) {
-      if (!ev?.id || localDeletes.has(ev.id)) continue;
-      const existing = byId.get(ev.id);
-      byId.set(ev.id, existing ? pickMoreProgressedEvaluation(existing, ev) : ev);
-    }
-  }
-
-  for (const ev of Object.values(localUpserts)) {
-    if (!ev?.id || localDeletes.has(ev.id)) continue;
-    const existing = byId.get(ev.id);
-    byId.set(ev.id, existing ? pickMoreProgressedEvaluation(existing, ev) : ev);
-  }
-
   const byTicketNo = new Map<string, SamplingEvaluation>();
-  for (const ev of byId.values()) {
+  for (const ev of incomingList) {
+    if (!ev?.id) continue;
     const normNo = String(ev.nomorTiket || ev.ticket?.nomorTiket || '').trim().toLowerCase();
     if (!normNo) {
       byTicketNo.set(`__id_${ev.id}`, ev);
@@ -206,25 +130,12 @@ const mergeEvaluationsWithLocal = (
 
 const mergeCalibrationsWithLocal = (
   incomingList: CalibrationRecord[],
-  currentLocalList: CalibrationRecord[] = [],
-  includeCurrentLocalWhenQuotaExceeded = firestoreQuotaExceededGlobal
+  _currentLocalList: CalibrationRecord[] = [],
+  _includeCurrentLocalWhenQuotaExceeded = false
 ): CalibrationRecord[] => {
-  const localUpserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
-  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
-
   const byId = new Map<string, CalibrationRecord>();
   for (const cal of incomingList) {
-    if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
-    byId.set(cal.id, cal);
-  }
-  if (includeCurrentLocalWhenQuotaExceeded) {
-    for (const cal of currentLocalList) {
-      if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
-      if (!byId.has(cal.id)) byId.set(cal.id, cal);
-    }
-  }
-  for (const cal of Object.values(localUpserts)) {
-    if (!cal?.id || localDeletes.has(cal.samplingEvaluationId)) continue;
+    if (!cal?.id) continue;
     byId.set(cal.id, cal);
   }
   const merged = Array.from(byId.values());
@@ -237,11 +148,10 @@ const reconcileTicketsWithEvaluations = (
   evalList: SamplingEvaluation[],
   clearMissingSampled = false
 ): Ticket[] => {
-  const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
   const res = deduplicateTicketsPrioritizingSampled(
     ticketList,
     evalList,
-    localDeletes,
+    new Set<string>(),
     clearMissingSampled
   );
   return res.changed ? res.tickets : ticketList;
@@ -497,58 +407,12 @@ export const safeSessionStorage = {
   },
 };
 
-// Safe storage wrapper for app data (tickets, evaluations, indicators)
+// Disabled: All application data is stored exclusively in the centralized Cloud SQL server (no localStorage caching).
 const safeStorage = {
-  getItem: (key: string): string | null => {
-    try {
-      if (typeof window === 'undefined' || !window.localStorage) return null;
-      return window.localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  },
-  setItem: (key: string, value: string): void => {
-    try {
-      if (typeof window === 'undefined' || !window.localStorage) return;
-      window.localStorage.setItem(key, value);
-    } catch (err) {
-      console.warn(`[SENADA Storage] QuotaExceededError on key "${key}". Cleaning non-essential keys...`, err);
-      try {
-        const allowed = [
-          ...Object.values(STORAGE_KEYS),
-          LOCAL_EVAL_UPSERTS_KEY,
-          LOCAL_EVAL_DELETES_KEY,
-          LOCAL_CAL_UPSERTS_KEY,
-        ];
-        for (let i = window.localStorage.length - 1; i >= 0; i--) {
-          const k = window.localStorage.key(i);
-          if (k && !allowed.includes(k)) {
-            window.localStorage.removeItem(k);
-          }
-        }
-        window.localStorage.setItem(key, value);
-      } catch (retryErr) {
-        console.warn(`[SENADA Storage] Could not persist "${key}". Operating in memory.`, retryErr);
-      }
-    }
-  },
-  removeItem: (key: string): void => {
-    try {
-      if (typeof window === 'undefined' || !window.localStorage) return;
-      window.localStorage.removeItem(key);
-    } catch {
-      // Ignore
-    }
-  },
+  getItem: (_key: string): string | null => null,
+  setItem: (_key: string, _value: string): void => {},
+  removeItem: (_key: string): void => {},
 };
-
-// Non-destructive schema compatibility check: never delete or overwrite already-synced data when upgrading app versions.
-(() => {
-  const prevVersion = Number(safeStorage.getItem(STORAGE_KEYS.SCHEMA_VERSION) || '0');
-  if (prevVersion < CURRENT_DATA_SCHEMA_VERSION) {
-    safeStorage.setItem(STORAGE_KEYS.SCHEMA_VERSION, String(CURRENT_DATA_SCHEMA_VERSION));
-  }
-})();
 
 // Robust ticket synchronization & merging engine for Client, Server, and Netlify
 export function mergeTicketsList(
@@ -736,140 +600,33 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return null;
   });
 
-  // 2. Users list synced with Firestore
-  const [users, setUsers] = useState<User[]>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.USERS_LIST);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch {}
-    }
-    return INITIAL_USERS;
-  });
-  // Users list synced with Express server & localStorage cache
+  // 2. Users list loaded strictly from centralized Cloud SQL (temporary default list until first fetch completes)
+  const [users, setUsers] = useState<User[]>(INITIAL_USERS);
 
   // 3. Active Tab
   const [activeTab, setActiveTab] = useState<string>('dashboard');
 
-  // 4. Indicators synced with Firestore (preserved verbatim without auto-rewriting saved weights/SOP on version updates)
-  const [indicators, setIndicators] = useState<Indicator[]>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.INDICATORS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch {
-        // fallback
-      }
-    }
-    return INITIAL_INDICATORS;
+  // 4. Indicators loaded strictly from centralized Cloud SQL
+  const [indicators, setIndicators] = useState<Indicator[]>(INITIAL_INDICATORS);
+
+  // 5. Tickets loaded strictly from centralized Cloud SQL
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+
+  // 6. Sampling Evaluations loaded strictly from centralized Cloud SQL
+  const [evaluations, setEvaluations] = useState<SamplingEvaluation[]>([]);
+
+  // 7. Calibrations loaded strictly from centralized Cloud SQL
+  const [calibrations, setCalibrations] = useState<CalibrationRecord[]>([]);
+
+  // 8. Google Sheet config loaded strictly from centralized Cloud SQL
+  const [sheetConfig, setSheetConfig] = useState<GoogleSheetConfig>({
+    url: null,
+    autoSync: false,
+    totalSyncedRows: 0,
+    totalEvaluations: 0,
+    totalCalibrations: 0,
+    status: 'idle',
   });
-
-  // Indicators synced with Express server & localStorage cache
-
-  // 5. Tickets synced with Firebase Firestore & localStorage cache
-  const [tickets, setTickets] = useState<Ticket[]>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.TICKETS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          const normalized = parsed.map(normalizeSyncedTicketForRead);
-          let cachedEvals: SamplingEvaluation[] = [];
-          try {
-            const savedEvals = safeStorage.getItem(STORAGE_KEYS.EVALUATIONS);
-            if (savedEvals) {
-              const parsedEvals = JSON.parse(savedEvals);
-              if (Array.isArray(parsedEvals)) {
-                cachedEvals = parsedEvals.map(normalizeSyncedEvaluationForRead);
-              }
-            }
-          } catch {
-            // ignore
-          }
-          const localDeletes = new Set(readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []));
-          return deduplicateTicketsPrioritizingSampled(normalized, cachedEvals, localDeletes).tickets;
-        }
-      } catch {
-        // fallback
-      }
-    }
-    return [];
-  });
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(tickets));
-  }, [tickets]);
-
-  // Tickets dataset hydrated & updated from Express server + SSE
-
-  // 6. Sampling Evaluations synced with Firebase Firestore & localStorage cache
-  const [evaluations, setEvaluations] = useState<SamplingEvaluation[]>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.EVALUATIONS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.map(normalizeSyncedEvaluationForRead);
-      } catch {
-        // fallback
-      }
-    }
-    return [];
-  });
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evaluations));
-  }, [evaluations]);
-
-  // Evaluations hydrated & updated from Express server + SSE
-
-  // 7. Calibrations synced with Firebase Firestore & localStorage cache
-  const [calibrations, setCalibrations] = useState<CalibrationRecord[]>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.CALIBRATIONS);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.map(normalizeSyncedCalibrationForRead);
-      } catch {
-        // fallback
-      }
-    }
-    return [];
-  });
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calibrations));
-  }, [calibrations]);
-
-  // Calibrations hydrated & updated from Express server + SSE
-
-  // 8. Google Sheet config synced with Firebase Firestore & localStorage cache
-  const [sheetConfig, setSheetConfig] = useState<GoogleSheetConfig>(() => {
-    const saved = safeStorage.getItem(STORAGE_KEYS.SHEET);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
-      } catch {
-        // fallback
-      }
-    }
-    return {
-      url: null,
-      autoSync: false,
-      totalSyncedRows: 0,
-      totalEvaluations: 0,
-      totalCalibrations: 0,
-      status: 'idle',
-    };
-  });
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
-  }, [sheetConfig]);
-
-  // Sheet config hydrated & updated from Express server + SSE
 
   const [isFirebaseSyncing, setIsFirebaseSyncing] = useState(false);
 
@@ -1045,29 +802,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [currentUser, sessionExpiresAt, resetSessionTimer]);
 
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(users));
-  }, [users]);
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.INDICATORS, JSON.stringify(indicators));
-  }, [indicators]);
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.TICKETS, JSON.stringify(tickets));
-  }, [tickets]);
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.EVALUATIONS, JSON.stringify(evaluations));
-  }, [evaluations]);
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.CALIBRATIONS, JSON.stringify(calibrations));
-  }, [calibrations]);
-
-  useEffect(() => {
-    safeStorage.setItem(STORAGE_KEYS.SHEET, JSON.stringify(sheetConfig));
-  }, [sheetConfig]);
+  // All app datasets stay strictly in memory hydrated from centralized Cloud SQL (no localStorage mirroring)
 
   // ==========================================
   // MULTI-IP, MULTI-DEVICE, REALTIME SERVER SYNC
@@ -1083,7 +818,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       try {
         const res = await fetch(`/api/data${endpoint}`, {
           method: upperMethod,
-          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
           body: body !== undefined ? JSON.stringify(body) : undefined,
           signal:
             typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
@@ -1108,6 +844,23 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             error: parsed?.error || `Server merespons HTTP ${res.status}.`,
           };
           if (attempt < maxAttempts && res.status >= 500) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            continue;
+          }
+          return lastFailure;
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          const ct = res.headers.get('content-type') || 'unknown';
+          console.warn(
+            `[Server API] ${endpoint} returned invalid JSON (status ${res.status}, type ${ct}, len ${rawText.length}, attempt ${attempt}/${maxAttempts})`
+          );
+          lastFailure = {
+            success: false,
+            parseError: true,
+            status: res.status,
+            error: `Format respons server tidak sesuai (HTTP ${res.status}).`,
+          };
+          if (attempt < maxAttempts) {
             await new Promise((resolve) => setTimeout(resolve, 600));
             continue;
           }
@@ -1414,30 +1167,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     []
   );
 
-  const pushLocalMutationsToServer = useCallback(async () => {
-    const localUpserts = readLocalJson<Record<string, SamplingEvaluation>>(LOCAL_EVAL_UPSERTS_KEY, {});
-    const localCalUpserts = readLocalJson<Record<string, CalibrationRecord>>(LOCAL_CAL_UPSERTS_KEY, {});
-    const localDeletes = readLocalJson<string[]>(LOCAL_EVAL_DELETES_KEY, []);
-    const upsertsArr = Object.values(localUpserts);
-    const calUpsertsArr = Object.values(localCalUpserts);
-    if (upsertsArr.length === 0 && calUpsertsArr.length === 0 && localDeletes.length === 0) {
-      return null;
-    }
-    const res = await callServerApi('/merge-local', 'POST', {
-      evaluations: upsertsArr,
-      calibrations: calUpsertsArr,
-      deletedEvaluationIds: localDeletes,
-    });
-    if (res && res.success) {
-      writeLocalJson(LOCAL_EVAL_UPSERTS_KEY, {});
-      writeLocalJson(LOCAL_CAL_UPSERTS_KEY, {});
-      writeLocalJson(LOCAL_EVAL_DELETES_KEY, []);
-      if (res.db) {
-        applyServerDb(res.db);
-      }
-    }
-    return res;
-  }, [callServerApi, applyServerDb]);
+  // No local browser mutation queue — all writes go directly to centralized Cloud SQL
+  const pushLocalMutationsToServer = useCallback(async () => null, []);
 
   const fetchFullServerDb = useCallback(async () => {
     if (inFlightFullFetchRef.current) {
@@ -4143,9 +3874,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         totalSkippedDup > 0
           ? ` ${totalSkippedDup} baris dengan nomor tiket yang sudah ada dilewati agar tidak terduplikasi.`
           : '';
-      const storageSuffix = serverSaved
-        ? 'Data tersimpan aman di server aplikasi (data sampling tanggal sebelumnya tetap dipertahankan).'
-        : 'Data tersimpan sementara di penyimpanan lokal browser karena server aplikasi sedang tidak merespons.';
+      if (!serverSaved) {
+        return {
+          success: false,
+          message:
+            'Gagal menyimpan data impor ke server Cloud SQL. Tidak ada data yang disimpan lokal — silakan periksa koneksi lalu ulangi impor.',
+        };
+      }
+
+      const storageSuffix =
+        'Seluruh data tersimpan langsung di server Cloud SQL dan dapat diakses semua perangkat.';
 
       return {
         success: true,
